@@ -54,6 +54,7 @@ import logging
 import re
 import urllib.parse
 from collections import namedtuple
+from copy import deepcopy
 from importlib import import_module
 
 import bleach
@@ -62,7 +63,7 @@ from django.utils import timezone
 from web_fragments.fragment import Fragment
 from webob import Response
 from xblock.core import List, Scope, String, XBlock
-from xblock.fields import Boolean, Float, Integer
+from xblock.fields import EXPLICITLY_SET, Boolean, Dict, Float, Integer
 from xblock.validation import ValidationMessage
 
 try:
@@ -190,6 +191,33 @@ class LaunchTarget:
     IFRAME = LaunchTargetOption('Inline', 'iframe')
     MODAL = LaunchTargetOption('Modal', 'modal')
     NEW_WINDOW = LaunchTargetOption('New Window', 'new_window')
+
+
+class ConfigurationReference(String):
+    """Preserve explicit assignments even when equal to a cached blank default."""
+
+    def __set__(self, xblock, value):
+        super().__set__(xblock, value)
+        # String normally drops assignments equal to an already-read default.
+        self._mark_dirty(xblock, EXPLICITLY_SET)
+
+
+class PlacementOverrides(Dict):
+    """An authored override map: absent keys inherit, null values never do."""
+
+    def from_json(self, value):
+        """Validate assignments, stored values and imported maps."""
+        value = super().from_json(value)
+        if value is None:
+            raise ValueError("placement_overrides must be a dictionary, not None")
+        if any(not isinstance(key, str) for key in value):
+            raise ValueError("placement_overrides keys must be strings")
+        if any(item is None for item in value.values()):
+            raise ValueError("Remove an override key to inherit; None is not an override")
+        return value
+
+    enforce_type = from_json
+    to_json = from_json
 
 
 @XBlock.needs('i18n')
@@ -326,6 +354,19 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         display_name=_("LTI Reusability ID"),
         scope=Scope.settings,
         help=_("Enter the ID of an existing reusable tool configuration."),
+    )
+
+    reusable_configuration_id = ConfigurationReference(
+        display_name=_("Reusable configuration ID"),
+        scope=Scope.settings,
+        default="",
+        help=_("The selected registration's passport ID. Blank means no selection."),
+    )
+
+    placement_overrides = PlacementOverrides(
+        scope=Scope.settings,
+        default={},
+        enforce_type=True,
     )
 
     # LTI 1.3 fields
@@ -1986,6 +2027,21 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             'lti_2_0_result_rest_handler': 'result_service_url'
         }
         return getattr(self, mapping[service_name])
+
+    @classmethod
+    def parse_xml(cls, node, runtime, keys):
+        """Read the legacy reference only when the canonical attribute is absent."""
+        node = deepcopy(node)
+        legacy_reference = node.attrib.pop("lti_1p3_passport_id", None)
+        if "reusable_configuration_id" not in node.attrib and legacy_reference is not None:
+            node.set("reusable_configuration_id", legacy_reference)
+        return super().parse_xml(node, runtime, keys)
+
+    def _add_field(self, node, field_name, field):
+        """Exclude legacy selection and key material in either XML representation."""
+        if field_name in ("lti_1p3_passport_id", "lti_1p3_tool_public_key"):
+            return
+        super()._add_field(node, field_name, field)
 
     def index_dictionary(self):
         """

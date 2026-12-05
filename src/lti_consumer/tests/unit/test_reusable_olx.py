@@ -7,7 +7,7 @@ from unittest.mock import patch
 import ddt
 from django.test import SimpleTestCase
 from lxml import etree
-from xblock.fields import ScopeIds
+from xblock.fields import Scope, ScopeIds
 from workbench.runtime import WorkbenchRuntime
 from xblock.runtime import DictKeyValueStore
 
@@ -69,6 +69,64 @@ class TestReusableOlx(SimpleTestCase):
         imported = self.parse(dict(exported.attrib))
         self.assertEqual(imported.reusable_configuration_id, reference or "")
         self.assertEqual(self.export(imported).get("reusable_configuration_id"), reference)
+
+    def test_blank_selection_after_reading_default_remains_explicit(self):
+        """Opening a never-configured field before saving blank must not erase intent."""
+        block = self.parse({})
+        self.assertEqual(block.reusable_configuration_id, "")
+        block.reusable_configuration_id = ""
+        block.save()
+        self.assertEqual(self.export(block).get("reusable_configuration_id"), "")
+
+    @ddt.data(REFERENCE, "malformed-reference")
+    def test_import_preserves_unresolved_reference_and_input_xml(self, reference):
+        """Transport does not resolve, clear or rewrite an unavailable selection."""
+        node = etree.Element("lti_consumer", reusable_configuration_id=reference)
+        original = etree.tostring(node)
+        destination = self.parse({})
+        block = LtiConsumerXBlock.parse_xml(node, destination.runtime, destination.scope_ids)
+        self.assertEqual(block.reusable_configuration_id, reference)
+        self.assertEqual(etree.tostring(node), original)
+        self.assertEqual(self.export(block).get("reusable_configuration_id"), reference)
+
+    @ddt.data("saved-tool-public-key", None)
+    def test_settings_fields_and_reference_only_export(self, public_key):
+        """Transport uses content fields and cannot look up registration credentials."""
+        block = self.parse({"reusable_configuration_id": REFERENCE})
+        block.lti_1p3_passport_id = LEGACY_REFERENCE if public_key else None
+        block.lti_1p3_tool_public_key = public_key
+        self.assertEqual(block.fields["reusable_configuration_id"].scope, Scope.settings)
+        self.assertEqual(block.fields["placement_overrides"].scope, Scope.settings)
+        exported = self.export(block)
+        self.assertEqual(exported.get("reusable_configuration_id"), REFERENCE)
+        self.assertNotIn("lti_1p3_passport_id", exported.attrib)
+        self.assertNotIn("lti_1p3_tool_public_key", exported.attrib)
+        serialized = etree.tostring(exported).decode()
+        self.assertNotIn("saved-tool-public-key", serialized)
+        self.assertNotIn("lti_1p3_passport_id", serialized)
+        self.assertNotIn("lti_1p3_tool_public_key", serialized)
+
+    @ddt.data(None, {"button_text": None}, {1: "value"}, [])
+    def test_invalid_overrides_rejected(self, overrides):
+        """None is not inheritance; override maps require string keys."""
+        block = self.parse({})
+        with self.assertRaises((TypeError, ValueError)):
+            block.placement_overrides = overrides
+
+    @ddt.data("null", '{"button_text": null}', '["not-a-map"]')
+    def test_invalid_overrides_rejected_on_import(self, serialized):
+        """OLX cannot introduce null inheritance markers."""
+        with self.assertRaises((TypeError, ValueError)):
+            self.parse({"placement_overrides": serialized})
+
+    def test_mutated_override_map_is_validated_before_save_and_export(self):
+        """Mutable Dict fields must not bypass validation through in-place edits."""
+        block = self.parse({})
+        block.placement_overrides["button_text"] = None
+        with self.assertRaises((TypeError, ValueError)):
+            block.save()
+        with self.assertRaises((TypeError, ValueError)):
+            self.export(block)
 
     @ddt.data({}, {"button_text": "", "has_score": False, "weight": 0, "custom_parameters": []})
     def test_override_dictionary_round_trip(self, overrides):
