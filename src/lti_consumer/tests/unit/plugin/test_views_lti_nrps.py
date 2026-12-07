@@ -17,6 +17,7 @@ from lti_consumer.lti_1p3.constants import (
 from lti_consumer.lti_xblock import LtiConsumerXBlock
 from lti_consumer.models import LtiConfiguration
 from lti_consumer.plugin.views import LtiNrpsContextMembershipViewSet
+from lti_consumer.resolver import resolve
 from lti_consumer.tests.test_utils import TestBaseWithPatch, make_reusable_configuration, make_xblock
 
 
@@ -123,29 +124,32 @@ class LtiNrpsTestCase(APITransactionTestCase, TestBaseWithPatch):  # noqa: F821
         rsa_key = RSA.generate(2048)
         self.public_key = rsa_key.publickey().export_key()
 
-        self.xblock_attributes = {
-            'lti_version': 'lti_1p3',
-            'lti_1p3_launch_url': 'http://tool.example/launch',
-            'lti_1p3_oidc_url': 'http://tool.example/oidc',
-            # Intentionally using the same key for tool key to
-            # allow using signing methods and make testing easier.
-            'lti_1p3_tool_public_key': self.public_key,
+        self.xblock = make_xblock('lti_consumer', LtiConsumerXBlock, {})
 
-            # LTI NRPS related attributes
-            'lti_1p3_enable_nrps': True
-        }
-
-        self.xblock = make_xblock('lti_consumer', LtiConsumerXBlock, self.xblock_attributes)
-
-        # Create configuration; the tool key completes the runtime identity.
+        # Runtime identity, tool key and the NRPS switch belong to the registration.
+        # Intentionally using the same key for tool key to allow using signing
+        # methods and make testing easier.
         self.configuration = make_reusable_configuration(
+            lti_1p3_launch_url='http://tool.example/launch',
+            lti_1p3_oidc_url='http://tool.example/oidc',
             lti_1p3_tool_public_key=self.public_key.decode(),
+            lti_advantage_enable_nrps=True,
         )
+        self.xblock.reusable_configuration_id = str(self.configuration.passport_id)
+        self.resolved = resolve(self.xblock)
         self.lti_config = LtiConfiguration.objects.create(
             location=self.xblock.scope_ids.usage_id,
             version=LtiConfiguration.LTI_1P3,
             reusable_configuration=self.configuration,
         )
+
+        # The callback reads the published branch; only that boundary is stubbed.
+        published_patcher = patch(
+            'lti_consumer.resolver.compat.load_published_xblock',
+            return_value=self.xblock,
+        )
+        self.addCleanup(published_patcher.stop)
+        published_patcher.start()
 
         # Patch internal method to avoid calls to modulestore
         patcher = patch(
@@ -176,7 +180,7 @@ class LtiNrpsTestCase(APITransactionTestCase, TestBaseWithPatch):  # noqa: F821
         if not scopes:
             scopes = ''
 
-        consumer = self.lti_config.get_lti_consumer()
+        consumer = self.lti_config.get_lti_consumer(self.resolved)
         token = consumer.key_handler.encode_and_sign({
             "iss": "https://example.com",
             "scopes": scopes,
@@ -239,12 +243,13 @@ class LtiNrpsContextMembershipViewsetTestCase(LtiNrpsTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response['content-type'], 'application/vnd.ims.lti-nrps.v2.membershipcontainer+json')
 
-    def test_nrps_disabled_on_block(self):
+    def test_nrps_disabled_on_registration(self):
         """
         Test that the endpoint returns 403 and does not fetch members when
-        NRPS is disabled on the XBlock, even with a correctly scoped token.
+        NRPS is disabled on the registration, even with a correctly scoped token.
         """
-        self.xblock.lti_1p3_enable_nrps = False
+        self.configuration.lti_advantage_enable_nrps = False
+        self.configuration.save()
         self._set_lti_token('https://purl.imsglobal.org/spec/lti-nrps/scope/contextmembership.readonly')
 
         with patch('lti_consumer.plugin.views.compat.get_course_members') as get_members_mock:

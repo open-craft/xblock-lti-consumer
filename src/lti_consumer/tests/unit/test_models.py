@@ -14,7 +14,13 @@ from django.test import TestCase
 from edx_django_utils.cache import RequestCache
 from opaque_keys.edx.locator import CourseLocator
 
-from lti_consumer.exceptions import ReusableConfigurationUnavailable
+from lti_consumer.exceptions import (
+    ReusableConfigurationUnavailable,
+    UnboundSelection,
+    UnsupportedVersion,
+)
+from lti_consumer.lti_1p1.consumer import LtiConsumer1p1
+from lti_consumer.lti_1p3.consumer import LtiAdvantageConsumer
 from lti_consumer.lti_xblock import LtiConsumerXBlock
 from lti_consumer.models import (
     CourseAllowPIISharingInLTIFlag,
@@ -25,10 +31,28 @@ from lti_consumer.models import (
     LtiDlContentItem,
     ReusableLtiConfiguration,
 )
+from lti_consumer.resolver import ResolvedPlacement, resolve
 from lti_consumer.tests.test_utils import TestBaseWithPatch, make_reusable_configuration, make_xblock
 
 LAUNCH_URL = 'http://tool.example/launch'
 DEEP_LINK_URL = 'http://tool.example/deep-link/launch'
+
+
+def resolved_placement(configuration, version=None, **settings):
+    """Return the resolution the model consumes for one saved registration.
+
+    The resolver owns how the full settings dictionary is built and is tested there. These
+    tests pin the model's side of the contract: it takes the version and identity from the
+    resolution's registration and reads only the two allowlisted launch URL keys.
+    """
+    values = {'launch_url': LAUNCH_URL, 'lti_1p3_launch_url': LAUNCH_URL}
+    values.update(settings)
+    return ResolvedPlacement(
+        configuration=configuration,
+        version=version or configuration.version,
+        external=False,
+        settings=values,
+    )
 
 
 @ddt.ddt
@@ -68,11 +92,13 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
 
         # Runtime identity, keys and binding live on the reusable configurations only.
         self.reusable_configuration = make_reusable_configuration(
+            lti_1p3_launch_url=LAUNCH_URL,
             lti_1p3_tool_public_key=self.public_key.decode(),
         )
         self.reusable_configuration_db = make_reusable_configuration(
             name='Database reusable configuration',
             lti_1p3_client_id='database-client-id',
+            lti_1p3_launch_url=LAUNCH_URL,
             lti_1p3_tool_public_key=self.public_key.decode(),
         )
 
@@ -109,18 +135,9 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
             external_id="test-external-id"
         )
 
-    def _get_1p3_config(self, **kwargs):
-        """
-        Helper function to create a LtiConfiguration object with specific attributes
-        """
-        defaults = kwargs
-        defaults["version"] = LtiConfiguration.LTI_1P3
-        defaults.setdefault("reusable_configuration", self.reusable_configuration)
-        config, _ = LtiConfiguration.objects.update_or_create(
-            location=self.xblock_1.scope_ids.usage_id,
-            defaults=defaults,
-        )
-        return config
+    def resolved_external(self):
+        """Return the resolution the external mode reports: no selection, no registration."""
+        return ResolvedPlacement(configuration=None, version=None, external=True, settings={})
 
     @patch("lti_consumer.models.LtiConfiguration._get_lti_1p3_consumer")
     @patch("lti_consumer.models.LtiConfiguration._get_lti_1p1_consumer")
@@ -128,20 +145,31 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         """
         Check if the correct LTI consumer is returned.
         """
-        self.lti_1p1_config.get_lti_consumer()
-        lti_1p1_mock.assert_called()
+        resolved_1p1 = resolved_placement(self.reusable_configuration, version=LtiConfiguration.LTI_1P1)
+        self.lti_1p3_config.get_lti_consumer(resolved_1p1)
+        lti_1p1_mock.assert_called_once_with(resolved_1p1)
+        lti_1p3_mock.assert_not_called()
 
-        self.lti_1p3_config.get_lti_consumer()
-        lti_1p3_mock.assert_called()
+        resolved_1p3 = resolved_placement(self.reusable_configuration)
+        self.lti_1p1_config.get_lti_consumer(resolved_1p3)
+        lti_1p3_mock.assert_called_once_with(resolved_1p3)
+        lti_1p1_mock.assert_called_once()
 
-    def test_get_lti_1p3_consumer_invalid_config_store(self):
+    def test_an_unrecognized_stored_config_store_cannot_select_a_consumer(self):
         """
-        Check that NotImplementedError is raised when config_store is not a valid value.
+        The removed config_store branch is not replaced by a fallback.
+
+        The stored selection used to raise NotImplementedError for an unknown value; now
+        the resolved version alone picks the builder, so an unknown stored value simply
+        has no effect.
         """
         self.lti_1p3_config.config_store = 'edX'
+        resolved = resolved_placement(self.reusable_configuration)
 
-        with self.assertRaises(NotImplementedError):
-            self.lti_1p3_config.get_lti_consumer()
+        with patch.object(LtiConfiguration, '_get_lti_1p3_consumer') as lti_1p3_mock:
+            self.lti_1p3_config.get_lti_consumer(resolved)
+
+        lti_1p3_mock.assert_called_once_with(resolved)
 
     @patch("lti_consumer.models.LtiConsumer1p1")
     @patch("lti_consumer.models.get_external_config_from_filter")
@@ -157,14 +185,15 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         }
         mock_consumer.return_value = "consumer"
 
-        self.assertEqual(self.lti_1p1_external.get_lti_consumer(), "consumer")
+        self.assertEqual(self.lti_1p1_external.get_lti_consumer(self.resolved_external()), "consumer")
         mock_consumer.assert_called_once_with("https://example.com", "client_key", "secret")
 
-    @patch("lti_consumer.models.LtiConfiguration._get_lti_1p3_consumer")
-    @patch("lti_consumer.models.LtiConfiguration._get_lti_1p1_consumer")
+    @patch("lti_consumer.models.external_multiple_launch_urls_enabled", return_value=False)
+    @patch("lti_consumer.models.LtiConsumer1p1")
+    @patch("lti_consumer.models.build_lti_1p3_consumer")
     @patch("lti_consumer.models.get_external_config_from_filter")
     def test_get_lti_consumer_external_config_version_takes_priority(
-        self, mock_filter, mock_1p1, mock_1p3
+        self, mock_filter, mock_build, mock_1p1, _multiple_launch_urls
     ):
         """
         When config_store is external, the version from external config
@@ -175,17 +204,19 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
             "version": LtiConfiguration.LTI_1P3,
             "lti_1p3_client_id": "test-client",
         }
-        mock_1p3.return_value = "lti_1p3_consumer"
-        mock_1p1.return_value = "lti_1p1_consumer"
+        mock_build.return_value = "lti_1p3_consumer"
+        # The block-level multiple-launch-URLs feature is read from the placement's course.
+        self.lti_1p1_external.location = 'block-v1:course+test+2020+type@problem+block@external-1p1'
 
-        result = self.lti_1p1_external.get_lti_consumer()
+        result = self.lti_1p1_external.get_lti_consumer(self.resolved_external())
 
         self.assertEqual(result, "lti_1p3_consumer")
-        mock_1p3.assert_called_once()
+        mock_build.assert_called_once()
+        self.assertIs(mock_build.call_args.args[0], LtiAdvantageConsumer)
         mock_1p1.assert_not_called()
 
     @patch("lti_consumer.models.get_external_config_from_filter")
-    def test_get_effective_version_falls_back_on_external_without_version(
+    def test_get_external_version_falls_back_on_external_without_version(
         self, mock_filter
     ):
         """
@@ -199,18 +230,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
             external_id="test:x",
             location='block-v1:course+test+2020+type@problem+block@effver-fallback',
         )
-        self.assertEqual(config.get_effective_version(), LtiConfiguration.LTI_1P1)
-
-    def test_get_effective_version_non_external(self):
-        """
-        Non-external config_store returns the stored version directly.
-        """
-        config = LtiConfiguration.objects.create(
-            version=LtiConfiguration.LTI_1P3,
-            config_store=LtiConfiguration.CONFIG_ON_XBLOCK,
-            location='block-v1:course+test+2020+type@problem+block@effver-non-ext',
-        )
-        self.assertEqual(config.get_effective_version(), LtiConfiguration.LTI_1P3)
+        self.assertEqual(config.get_external_version(), LtiConfiguration.LTI_1P1)
 
     def test_repr(self):
         """
@@ -227,26 +247,22 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
             f"[CONFIG_ON_XBLOCK] lti_1p3 - {dummy_location}"
         )
 
-    @ddt.data(
-        LtiConfiguration.CONFIG_ON_XBLOCK,
-        LtiConfiguration.CONFIG_ON_DB,
-        LtiConfiguration.CONFIG_EXTERNAL,
-    )
     @patch('lti_consumer.models.get_external_config_from_filter')
-    @patch('lti_consumer.models.external_multiple_launch_urls_enabled')
-    def test_lti_consumer_ags_enabled(self, config_store, external_multiple_launch_urls_enabled_mock, filter_mock):
+    def test_lti_consumer_ags_enabled(self, filter_mock):
         """
         Check if LTI AGS is properly included when block is graded.
+
+        The registration owns the AGS mode: the external provider's value, the block's
+        value and the placement's stored value are all present and none of them is read.
         """
-        filter_mock.return_value = {'lti_advantage_ags_mode': 'programmatic'}
-        external_multiple_launch_urls_enabled_mock.return_value = False
-        config = self._get_1p3_config(
-            config_store=config_store,
-            lti_advantage_ags_mode='programmatic'
-        )
+        filter_mock.return_value = {'lti_advantage_ags_mode': 'external'}
+        self.reusable_configuration.lti_advantage_ags_mode = 'programmatic'
+        self.reusable_configuration.save()
+        self.xblock.lti_advantage_ags_mode = 'disabled'
+        config = self.lti_1p3_config
 
         # Get LTI 1.3 consumer
-        consumer = config.get_lti_consumer()
+        consumer = config.get_lti_consumer(resolved_placement(self.reusable_configuration))
 
         # Check that LTI claim was included in extra claims
         self.assertEqual(
@@ -264,47 +280,85 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
             }
         )
 
-    @ddt.data(
-        {'config_store': LtiConfiguration.CONFIG_ON_XBLOCK, 'expected_value': 'XBlock'},
-        {'config_store': LtiConfiguration.CONFIG_ON_DB, 'expected_value': 'disabled'},
-        {'config_store': LtiConfiguration.CONFIG_EXTERNAL, 'expected_value': 'external'},
-    )
-    @ddt.unpack
-    @patch('lti_consumer.models.get_external_config_from_filter')
-    def test_get_lti_advantage_ags_mode(self, filter_mock, config_store, expected_value):
-        """
-        Check if LTI AGS is properly returned.
-        """
-        filter_mock.return_value = {'lti_advantage_ags_mode': 'external'}
-        config = self._get_1p3_config(config_store=config_store, lti_advantage_ags_mode='disabled')
-
-        self.xblock.lti_advantage_ags_mode = 'XBlock'
-
-        self.assertEqual(config.get_lti_advantage_ags_mode(), expected_value)
-
-    @ddt.data(
-        LtiConfiguration.CONFIG_ON_XBLOCK,
-        LtiConfiguration.CONFIG_ON_DB,
-        LtiConfiguration.CONFIG_EXTERNAL,
-    )
     @patch('lti_consumer.models.get_external_config_from_filter')
     @patch('lti_consumer.models.external_multiple_launch_urls_enabled')
-    def test_lti_consumer_ags_declarative(self, config_store, external_multiple_launch_urls_enabled, filter_mock):
+    def test_lti_consumer_ags_enabled_for_external_config(self, multiple_launch_urls_mock, filter_mock):
+        """
+        An external configuration still supplies the AGS mode the consumer publishes.
+        """
+        multiple_launch_urls_mock.return_value = False
+        filter_mock.return_value = {
+            'lti_1p3_launch_url': LAUNCH_URL,
+            'lti_advantage_ags_mode': 'programmatic',
+        }
+        config = self.lti_1p3_config_external
+
+        consumer = config.get_lti_consumer(self.resolved_external())
+
+        self.assertEqual(
+            consumer.extra_claims,
+            {
+                'https://purl.imsglobal.org/spec/lti-ags/claim/endpoint':
+                {
+                    'scope': [
+                        'https://purl.imsglobal.org/spec/lti-ags/scope/lineitem',
+                        'https://purl.imsglobal.org/spec/lti-ags/scope/result.readonly',
+                        'https://purl.imsglobal.org/spec/lti-ags/scope/score',
+                    ],
+                    'lineitems': f'https://example.com/api/lti_consumer/v1/lti/{config.id}/lti-ags',
+                }
+            }
+        )
+
+    def test_get_lti_advantage_ags_mode(self):
+        """
+        Check if LTI AGS is properly returned.
+
+        The registration's mode wins over the block's and the placement's stored one.
+        """
+        self.reusable_configuration_db.lti_advantage_ags_mode = 'programmatic'
+        self.reusable_configuration_db.save()
+        self.xblock.lti_advantage_ags_mode = 'XBlock'
+        self.lti_1p3_config_db.lti_advantage_ags_mode = 'disabled'
+        self.lti_1p3_config_db.save()
+
+        self.assertEqual(
+            self.lti_1p3_config_db.get_lti_advantage_ags_mode(
+                resolved_placement(self.reusable_configuration_db),
+            ),
+            'programmatic',
+        )
+
+    @patch('lti_consumer.models.get_external_config_from_filter')
+    def test_get_lti_advantage_ags_mode_for_external_config(self, filter_mock):
+        """
+        An external configuration keeps supplying its own AGS mode.
+        """
+        filter_mock.return_value = {'lti_advantage_ags_mode': 'external'}
+
+        self.assertEqual(
+            self.lti_1p3_config_external.get_lti_advantage_ags_mode(self.resolved_external()),
+            'external',
+        )
+
+    @patch('lti_consumer.models.get_external_config_from_filter')
+    def test_lti_consumer_ags_declarative(self, filter_mock):
         """
         Check that a LineItem is created if AGS is set to the declarative mode.
         """
-        external_multiple_launch_urls_enabled.return_value = False
-        filter_mock.return_value = {'lti_advantage_ags_mode': 'declarative'}
-        self.xblock.lti_advantage_ags_mode = 'declarative'
+        filter_mock.return_value = {'lti_advantage_ags_mode': 'external'}
+        self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
+        self.reusable_configuration.save()
+        self.xblock.lti_advantage_ags_mode = 'disabled'
 
         # Include `start` and `due` dates
         self.xblock.start = datetime.now(timezone.utc)
         self.xblock.due = datetime.now(timezone.utc) + timedelta(days=2)
 
         # Get LTI 1.3 consumer
-        config = self._get_1p3_config(config_store=config_store, lti_advantage_ags_mode='declarative')
+        config = self.lti_1p3_config
 
-        consumer = config.get_lti_consumer()
+        consumer = config.get_lti_consumer(resolved_placement(self.reusable_configuration))
 
         # Check if lineitem was created
         self.assertEqual(LtiAgsLineItem.objects.count(), 1)
@@ -323,113 +377,226 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
             ags_claim.get('scope')
         )
 
-    @ddt.data(
-        LtiConfiguration.CONFIG_ON_XBLOCK,
-        LtiConfiguration.CONFIG_ON_DB,
-        LtiConfiguration.CONFIG_EXTERNAL,
-    )
-    @patch('lti_consumer.models.get_external_config_from_filter')
-    @patch('lti_consumer.models.external_multiple_launch_urls_enabled')
-    def test_lti_consumer_deep_linking_enabled(self, config_store, external_multiple_launch_urls_enabled, filter_mock):
+    def test_declarative_lineitem_uses_the_resolved_grading_settings(self):
         """
-        Check if LTI DL is properly instanced when configured.
+        The registration's allowlisted weight and display name label the LineItem.
+
+        The block carries different values, and is only the source for the dates, which
+        are not allowlisted.
         """
-        filter_mock.return_value = {'lti_advantage_deep_linking_enabled': True}
-        external_multiple_launch_urls_enabled.return_value = False
-        config = self._get_1p3_config(
-            config_store=config_store,
-            lti_advantage_deep_linking_enabled=True
+        self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
+        self.reusable_configuration.grade_weight = 7
+        self.reusable_configuration.display_name = 'Registration display name'
+        self.reusable_configuration.save()
+        self.xblock.weight = 2
+        self.xblock.display_name = 'Block display name'
+        self.xblock.start = datetime.now(timezone.utc)
+        self.xblock.due = datetime.now(timezone.utc) + timedelta(days=2)
+
+        self.lti_1p3_config.get_lti_consumer(
+            resolved_placement(
+                self.reusable_configuration,
+                weight=7,
+                display_name='Registration display name',
+            ),
         )
 
+        lineitem = LtiAgsLineItem.objects.get()
+        self.assertEqual(lineitem.score_maximum, 7)
+        self.assertEqual(lineitem.label, 'Registration display name')
+        self.assertEqual(lineitem.start_date_time, self.xblock.start)
+        self.assertEqual(lineitem.end_date_time, self.xblock.due)
+
+    def test_declarative_lineitem_keeps_a_falsy_resolved_value(self):
+        """
+        An explicit zero weight and blank display name are authoritative, not the block's.
+
+        The resolved settings decide by key presence, so a falsy value is never replaced
+        by the block's non-zero weight or non-blank name.
+        """
+        self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
+        self.reusable_configuration.grade_weight = 5.0
+        self.reusable_configuration.display_name = 'Registration display name'
+        self.reusable_configuration.save()
+        self.xblock.weight = 2
+        self.xblock.display_name = 'Block display name'
+
+        self.lti_1p3_config.get_lti_consumer(
+            resolved_placement(self.reusable_configuration, weight=0, display_name=''),
+        )
+
+        lineitem = LtiAgsLineItem.objects.get()
+        self.assertEqual(lineitem.score_maximum, 0)
+        self.assertEqual(lineitem.label, '')
+
+    def test_declarative_lineitem_is_reused_instead_of_recreated(self):
+        """An existing LineItem is reused; a later build does not relabel or recreate it."""
+        self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
+        self.reusable_configuration.save()
+        existing = LtiAgsLineItem.objects.create(
+            lti_configuration=self.lti_1p3_config,
+            resource_id=str(self.lti_1p3_config.location),
+            resource_link_id=self.lti_1p3_config.location,
+            label='Existing label',
+            score_maximum=4.0,
+        )
+
+        self.lti_1p3_config.get_lti_consumer(
+            resolved_placement(self.reusable_configuration, weight=7, display_name='New label'),
+        )
+
+        self.assertEqual(LtiAgsLineItem.objects.count(), 1)
+        existing.refresh_from_db()
+        self.assertEqual(existing.label, 'Existing label')
+        self.assertEqual(existing.score_maximum, 4.0)
+
+    @patch('lti_consumer.models.get_external_config_from_filter')
+    @patch('lti_consumer.models.external_multiple_launch_urls_enabled')
+    def test_lti_consumer_ags_declarative_for_external_config(self, multiple_launch_urls_mock, filter_mock):
+        """
+        An external configuration's declarative mode still creates the block's LineItem.
+        """
+        multiple_launch_urls_mock.return_value = False
+        filter_mock.return_value = {
+            'lti_1p3_launch_url': LAUNCH_URL,
+            'lti_advantage_ags_mode': 'declarative',
+        }
+        self.xblock.start = datetime.now(timezone.utc)
+        self.xblock.due = datetime.now(timezone.utc) + timedelta(days=2)
+        self.xblock.weight = 3.0
+        self.xblock.display_name = 'Block display name'
+
+        consumer = self.lti_1p3_config_external.get_lti_consumer(self.resolved_external())
+
+        self.assertEqual(LtiAgsLineItem.objects.count(), 1)
+        lineitem = LtiAgsLineItem.objects.get()
+        self.assertEqual(lineitem.start_date_time, self.xblock.start)
+        self.assertEqual(lineitem.end_date_time, self.xblock.due)
+        # An external configuration keeps its block-sourced grading defaults.
+        self.assertEqual(lineitem.score_maximum, 3.0)
+        self.assertEqual(lineitem.label, 'Block display name')
+        ags_claim = consumer.extra_claims['https://purl.imsglobal.org/spec/lti-ags/claim/endpoint']
+        self.assertIn(
+            'https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly',
+            ags_claim.get('scope')
+        )
+
+    def test_lti_consumer_deep_linking_enabled(self):
+        """
+        Check if LTI DL is properly instanced when configured on the registration.
+        """
+        self.reusable_configuration.lti_advantage_deep_linking_enabled = True
+        self.reusable_configuration.save()
+
         # Get LTI 1.3 consumer
-        consumer = config.get_lti_consumer()
+        consumer = self.lti_1p3_config.get_lti_consumer(
+            resolved_placement(self.reusable_configuration),
+        )
 
         # Check that LTI DL class is instanced.
         self.assertTrue(consumer.dl)
 
-    @ddt.data(
-        # Only the selected source is enabled, and each source carries a different URL,
-        # so a consumer that reads the wrong source finds no DL or the wrong URL.
-        {'config_store': LtiConfiguration.CONFIG_ON_XBLOCK, 'xblock_enabled': False,
-         'db_enabled': False, 'external_enabled': False, 'expected_url': None},
-        {'config_store': LtiConfiguration.CONFIG_ON_XBLOCK, 'xblock_enabled': True,
-         'db_enabled': False, 'external_enabled': False, 'expected_url': 'http://block.example/dl'},
-        {'config_store': LtiConfiguration.CONFIG_ON_DB, 'xblock_enabled': False,
-         'db_enabled': True, 'external_enabled': False, 'expected_url': 'http://database.example/dl'},
-        {'config_store': LtiConfiguration.CONFIG_EXTERNAL, 'xblock_enabled': False,
-         'db_enabled': False, 'external_enabled': True, 'expected_url': 'http://external.example/dl'},
-    )
-    @ddt.unpack
     @patch('lti_consumer.models.get_external_config_from_filter')
     @patch('lti_consumer.models.external_multiple_launch_urls_enabled')
-    def test_consumer_deep_linking_uses_the_stored_source(
-        self, multiple_launch_urls_mock, filter_mock, config_store, xblock_enabled, db_enabled,
-        external_enabled, expected_url,
+    def test_lti_consumer_deep_linking_enabled_for_external_config(
+        self, multiple_launch_urls_mock, filter_mock,
     ):
         """
-        Check the consumer's Deep Linking setup and launch URL against the stored source.
+        Check that an external configuration's DL setting is instanced.
         """
         multiple_launch_urls_mock.return_value = False
         filter_mock.return_value = {
-            'lti_advantage_deep_linking_enabled': external_enabled,
-            'lti_advantage_deep_linking_launch_url': 'http://external.example/dl',
+            'lti_1p3_launch_url': LAUNCH_URL,
+            'lti_advantage_deep_linking_enabled': True,
+            'lti_advantage_deep_linking_launch_url': DEEP_LINK_URL,
         }
-        config = self._get_1p3_config(
-            config_store=config_store,
-            lti_advantage_ags_mode=LtiConfiguration.LTI_ADVANTAGE_AGS_DISABLED,
-            lti_advantage_deep_linking_enabled=db_enabled,
-            lti_advantage_deep_linking_launch_url='http://database.example/dl',
+
+        consumer = self.lti_1p3_config_external.get_lti_consumer(self.resolved_external())
+
+        self.assertTrue(consumer.dl)
+
+    def test_consumer_deep_linking_comes_from_the_registration(self):
+        """
+        The registration owns the DL switch and URL; the block and the stored row do not.
+
+        The removed "stored source" selection no longer exists: every reusable placement
+        reads the registration it resolved to, and the block and row carry different,
+        conflicting values that must not be read.
+        """
+        self.reusable_configuration_db.lti_advantage_deep_linking_enabled = True
+        self.reusable_configuration_db.lti_advantage_deep_linking_launch_url = 'http://registration.example/dl'
+        self.reusable_configuration_db.save()
+        self.xblock.lti_advantage_deep_linking_enabled = False
+        self.xblock.lti_advantage_deep_linking_launch_url = 'http://block.example/dl'
+        self.lti_1p3_config_db.lti_advantage_deep_linking_enabled = False
+        self.lti_1p3_config_db.lti_advantage_deep_linking_launch_url = 'http://stored-row.example/dl'
+        self.lti_1p3_config_db.save()
+
+        consumer = self.lti_1p3_config_db.get_lti_consumer(
+            resolved_placement(self.reusable_configuration_db),
         )
 
-        self.xblock.lti_advantage_deep_linking_enabled = xblock_enabled
+        self.assertEqual(consumer.dl.deep_linking_launch_url, 'http://registration.example/dl')
+
+    def test_consumer_deep_linking_disabled_on_the_registration(self):
+        """
+        A registration that disables DL yields no service, whatever the block enables.
+        """
+        self.reusable_configuration.lti_advantage_deep_linking_enabled = False
+        self.reusable_configuration.save()
+        self.xblock.lti_advantage_deep_linking_enabled = True
         self.xblock.lti_advantage_deep_linking_launch_url = 'http://block.example/dl'
 
-        consumer = config.get_lti_consumer()
+        consumer = self.lti_1p3_config.get_lti_consumer(
+            resolved_placement(self.reusable_configuration),
+        )
 
-        if expected_url is None:
-            self.assertIsNone(consumer.dl)
-        else:
-            self.assertEqual(consumer.dl.deep_linking_launch_url, expected_url)
+        self.assertIsNone(consumer.dl)
 
     def test_unsupported_advantage_services_are_skipped(self):
         """
         Check that a consumer implementation without DL or NRPS support does not fail a build.
         """
-        from lti_consumer.lti_1p3.consumer import LtiAdvantageConsumer  # pylint: disable=import-outside-toplevel
-
-        config = self._get_1p3_config(
-            config_store=LtiConfiguration.CONFIG_ON_DB,
-            lti_advantage_ags_mode=LtiConfiguration.LTI_ADVANTAGE_AGS_DISABLED,
-            lti_advantage_deep_linking_enabled=True,
-            lti_advantage_enable_nrps=True,
-        )
+        self.reusable_configuration_db.lti_advantage_ags_mode = LtiConfiguration.LTI_ADVANTAGE_AGS_DISABLED
+        self.reusable_configuration_db.lti_advantage_deep_linking_enabled = True
+        self.reusable_configuration_db.lti_advantage_enable_nrps = True
+        self.reusable_configuration_db.save()
 
         with patch.object(LtiAdvantageConsumer, 'enable_deep_linking', side_effect=NotImplementedError), \
                 patch.object(LtiAdvantageConsumer, 'enable_nrps', side_effect=NotImplementedError):
-            consumer = config.get_lti_consumer()
+            consumer = self.lti_1p3_config_db.get_lti_consumer(
+                resolved_placement(self.reusable_configuration_db),
+            )
 
         # The build still returns a consumer, and neither unsupported service is set up.
         self.assertIsInstance(consumer, LtiAdvantageConsumer)
         self.assertIsNone(consumer.dl)
         self.assertIsNone(consumer.nrps)
 
-    @ddt.data(
-        {'config_store': LtiConfiguration.CONFIG_ON_XBLOCK, 'expected_value': False},
-        {'config_store': LtiConfiguration.CONFIG_ON_DB, 'expected_value': True},
-        {'config_store': LtiConfiguration.CONFIG_EXTERNAL, 'expected_value': True},
-    )
-    @ddt.unpack
-    @patch('lti_consumer.models.get_external_config_from_filter')
-    def test_get_lti_advantage_nrps_enabled(self, filter_mock, config_store, expected_value):
+    def test_get_lti_advantage_nrps_enabled(self):
         """
-        Check if LTI Deep Linking launch URL is properly returned.
+        Check the NRPS enable flag comes from the registration, not the block.
         """
-        filter_mock.return_value = {'lti_advantage_enable_nrps': True}
-        config = self._get_1p3_config(config_store=config_store, lti_advantage_enable_nrps=True)
-
+        self.reusable_configuration_db.lti_advantage_enable_nrps = True
+        self.reusable_configuration_db.save()
         self.xblock.lti_advantage_enable_nrps = False
 
-        self.assertEqual(config.get_lti_advantage_nrps_enabled(), expected_value)
+        self.assertTrue(
+            self.lti_1p3_config_db.get_lti_advantage_nrps_enabled(
+                resolved_placement(self.reusable_configuration_db),
+            ),
+        )
+
+    @patch('lti_consumer.models.get_external_config_from_filter')
+    def test_get_lti_advantage_nrps_enabled_for_external_config(self, filter_mock):
+        """
+        An external configuration keeps supplying its own NRPS flag.
+        """
+        filter_mock.return_value = {'lti_advantage_enable_nrps': True}
+
+        self.assertTrue(
+            self.lti_1p3_config_external.get_lti_advantage_nrps_enabled(self.resolved_external()),
+        )
 
     def test_existing_blank_signing_material_is_never_repaired(self):
         """
@@ -445,7 +612,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
 
         with patch.object(ReusableLtiConfiguration, 'save') as save_mock:
             with self.assertRaises(ReusableConfigurationUnavailable):
-                placement.get_runtime_identity()
+                placement.get_lti_consumer(resolved_placement(reusable_configuration))
             save_mock.assert_not_called()
 
         reusable_configuration.refresh_from_db()
@@ -468,11 +635,12 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         A stored component that is missing or malformed denies identity without a write.
         """
         ReusableLtiConfiguration.objects.filter(pk=self.reusable_configuration.pk).update(**{field: value})
+        self.reusable_configuration.refresh_from_db()
         placement = LtiConfiguration.objects.get(pk=self.lti_1p3_config.pk)
 
         with patch.object(ReusableLtiConfiguration, 'save') as save_mock:
             with self.assertRaises(ReusableConfigurationUnavailable):
-                placement.get_runtime_identity()
+                placement.get_lti_consumer(resolved_placement(self.reusable_configuration))
             save_mock.assert_not_called()
 
     def test_public_jwk_must_match_the_signing_key(self):
@@ -483,10 +651,11 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         ReusableLtiConfiguration.objects.filter(pk=self.reusable_configuration.pk).update(
             lti_1p3_internal_public_jwk=other.lti_1p3_internal_public_jwk,
         )
+        self.reusable_configuration.refresh_from_db()
         placement = LtiConfiguration.objects.get(pk=self.lti_1p3_config.pk)
 
         with self.assertRaises(ReusableConfigurationUnavailable):
-            placement.get_runtime_identity()
+            placement.get_lti_consumer(resolved_placement(self.reusable_configuration))
 
     def test_unparsable_signing_key_is_denied(self):
         """
@@ -495,10 +664,11 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         ReusableLtiConfiguration.objects.filter(pk=self.reusable_configuration.pk).update(
             lti_1p3_internal_private_key='not-a-private-key',
         )
+        self.reusable_configuration.refresh_from_db()
         placement = LtiConfiguration.objects.get(pk=self.lti_1p3_config.pk)
 
         with self.assertRaises(ReusableConfigurationUnavailable):
-            placement.get_runtime_identity()
+            placement.get_lti_consumer(resolved_placement(self.reusable_configuration))
 
     def test_encrypted_signing_key_is_denied_without_writes(self):
         """
@@ -508,11 +678,12 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         ReusableLtiConfiguration.objects.filter(pk=self.reusable_configuration.pk).update(
             lti_1p3_internal_private_key=encrypted_key,
         )
+        self.reusable_configuration.refresh_from_db()
         placement = LtiConfiguration.objects.get(pk=self.lti_1p3_config.pk)
 
         with patch.object(ReusableLtiConfiguration, 'save') as save_mock:
             with self.assertRaises(ReusableConfigurationUnavailable):
-                placement.get_runtime_identity()
+                placement.get_lti_consumer(resolved_placement(self.reusable_configuration))
             save_mock.assert_not_called()
 
     def test_public_only_signing_key_is_denied_without_writes(self):
@@ -522,11 +693,12 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         ReusableLtiConfiguration.objects.filter(pk=self.reusable_configuration.pk).update(
             lti_1p3_internal_private_key=self.public_key.decode(),
         )
+        self.reusable_configuration.refresh_from_db()
         placement = LtiConfiguration.objects.get(pk=self.lti_1p3_config.pk)
 
         with patch.object(ReusableLtiConfiguration, 'save') as save_mock:
             with self.assertRaises(ReusableConfigurationUnavailable):
-                placement.get_runtime_identity()
+                placement.get_lti_consumer(resolved_placement(self.reusable_configuration))
             save_mock.assert_not_called()
 
     def test_clean(self):
@@ -577,38 +749,36 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         with self.assertRaisesMessage(ValidationError, 'requires a reusable configuration'):
             placement.clean()
 
-    @ddt.data(
-        (LAUNCH_URL, DEEP_LINK_URL, [], [LAUNCH_URL, DEEP_LINK_URL]),
-        (LAUNCH_URL, DEEP_LINK_URL, ["http://other.url"], ["http://other.url"]),
-    )
-    @ddt.unpack
-    def test_get_redirect_uris_for_xblock_model_returns_expected(
-            self, launch_url, deep_link_url, redirect_uris, expected):
+    def test_get_redirect_uris_default_to_the_registration_urls(self):
         """
-        Returns expected redirect uris for xblock model
-        """
-        self.xblock.lti_1p3_launch_url = launch_url
-        self.xblock.lti_advantage_deep_linking_launch_url = deep_link_url
-        self.xblock.lti_1p3_redirect_uris = redirect_uris
+        Default redirect URIs come from the registration, not the block or stored row.
 
-        assert self.lti_1p3_config.get_lti_1p3_redirect_uris() == expected
-
-    @ddt.data(
-        (LAUNCH_URL, DEEP_LINK_URL, [], [LAUNCH_URL, DEEP_LINK_URL]),
-        (LAUNCH_URL, DEEP_LINK_URL, ["http://other.url"], ["http://other.url"]),
-    )
-    @ddt.unpack
-    def test_get_redirect_uris_for_db_model_returns_expected(
-            self, launch_url, deep_link_url, redirect_uris, expected):
+        The block and the placement row carry different URLs here, so reading either
+        source would show up in the result.
         """
-        Returns expected redirect uris for db model
-        """
-        self.lti_1p3_config_db.lti_1p3_launch_url = launch_url
-        self.lti_1p3_config_db.lti_advantage_deep_linking_launch_url = deep_link_url
-        self.lti_1p3_config_db.lti_1p3_redirect_uris = redirect_uris
+        self.reusable_configuration_db.lti_1p3_launch_url = LAUNCH_URL
+        self.reusable_configuration_db.lti_advantage_deep_linking_launch_url = DEEP_LINK_URL
+        self.reusable_configuration_db.lti_1p3_redirect_uris = []
+        self.reusable_configuration_db.save()
+        self.xblock.lti_1p3_launch_url = 'http://block.example/launch'
+        self.xblock.lti_advantage_deep_linking_launch_url = 'http://block.example/dl'
+        self.lti_1p3_config_db.lti_1p3_launch_url = 'http://row.example/launch'
+        self.lti_1p3_config_db.lti_advantage_deep_linking_launch_url = 'http://row.example/dl'
+        self.lti_1p3_config_db.lti_1p3_redirect_uris = ['http://row.example/redirect']
         self.lti_1p3_config_db.save()
 
-        assert self.lti_1p3_config_db.get_lti_1p3_redirect_uris() == expected
+        assert self.lti_1p3_config_db.get_lti_1p3_redirect_uris(
+            resolved_placement(self.reusable_configuration_db),
+        ) == [LAUNCH_URL, DEEP_LINK_URL]
+
+    def test_get_redirect_uris_prefer_the_registration_overrides(self):
+        """A registration's pre-registered redirect URIs win over its launch URLs."""
+        self.reusable_configuration_db.lti_1p3_redirect_uris = ['http://other.url']
+        self.reusable_configuration_db.save()
+
+        assert self.lti_1p3_config_db.get_lti_1p3_redirect_uris(
+            resolved_placement(self.reusable_configuration_db),
+        ) == ['http://other.url']
 
     @patch('lti_consumer.models.choose_lti_1p3_redirect_uris', return_value=None)
     @patch('lti_consumer.models.get_external_config_from_filter')
@@ -627,7 +797,10 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         }
         get_external_config_from_filter_mock.return_value = external_config
 
-        self.assertEqual(self.lti_1p3_config_external.get_lti_1p3_redirect_uris(), None)
+        self.assertEqual(
+            self.lti_1p3_config_external.get_lti_1p3_redirect_uris(self.resolved_external()),
+            None,
+        )
         get_external_config_from_filter_mock.assert_called_once_with({}, self.lti_1p3_config_external.external_id)
         choose_lti_1p3_redirect_uris.assert_called_once_with(
             external_config['lti_1p3_redirect_uris'],
@@ -673,8 +846,8 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
             version=LtiConfiguration.LTI_1P3,
         )
 
-        with self.assertRaises(ReusableConfigurationUnavailable):
-            placement.get_runtime_identity()
+        with self.assertRaises(UnboundSelection):
+            resolve(xblock)
 
         placement.refresh_from_db()
         self.assertIsNone(placement.reusable_configuration_id)
@@ -701,39 +874,41 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
             reusable_configuration=self.reusable_configuration_db,
         )
 
-        configuration = placement.reusable_configuration
-        self.assertIsNotNone(configuration)
-        self.assertEqual(placement.passport_id, configuration.passport_id)
-        self.assertEqual(placement.lti_1p3_client_id, configuration.lti_1p3_client_id)
-        self.assertEqual(placement.lti_1p3_tool_public_key, configuration.lti_1p3_tool_public_key)
-        self.assertEqual(placement.lti_1p3_tool_keyset_url, configuration.lti_1p3_tool_keyset_url)
-        self.assertEqual(placement.lti_1p3_private_key_id, configuration.lti_1p3_internal_private_key_id)
-        self.assertEqual(
-            placement.lti_1p3_public_jwk,
-            json.loads(configuration.lti_1p3_internal_public_jwk),
-        )
-        self.assertEqual(placement.lti_1p3_client_id, 'database-client-id')
-        self.assertNotEqual(placement.lti_1p3_client_id, 'legacy-client-id')
+        # The block selects the registration by its passport ID; the legacy passport field
+        # and the placement's own passport row are present and must not be read.
+        xblock = make_xblock('lti_consumer', LtiConsumerXBlock, self.xblock_attributes)
+        xblock.lti_1p3_passport_id = str(passport.pk)
+        xblock.reusable_configuration_id = str(self.reusable_configuration_db.passport_id)
+        self._load_block_patch.return_value = xblock
+
+        resolved = resolve(xblock)
+
+        self.assertEqual(resolved.configuration.pk, self.reusable_configuration_db.pk)
+        consumer = placement.get_lti_consumer(resolved)
+        self.assertEqual(consumer.client_id, 'database-client-id')
+        self.assertNotEqual(consumer.client_id, 'legacy-client-id')
+        self.assertIsNotNone(consumer.key_handler.key)
+        passport.refresh_from_db()
+        self.assertEqual(passport.lti_1p3_client_id, 'legacy-client-id')
 
     def test_unbound_placement_denies_identity_without_writing(self):
         """
         An unbound placement denies identity and never creates or attaches a registration.
+
+        The removed identity accessors no longer exist: selection is the runtime's only
+        identity source, so an unselected placement is refused before any model read.
         """
+        xblock = make_xblock('lti_consumer', LtiConsumerXBlock, self.xblock_attributes)
+        xblock.reusable_configuration_id = ''
         placement = LtiConfiguration.objects.create(
-            location='block-v1:course+test+2020+type@problem+block@unbound-identity',
+            location=xblock.scope_ids.usage_id,
             version=LtiConfiguration.LTI_1P3,
             config_store=LtiConfiguration.CONFIG_ON_DB,
         )
         before = ReusableLtiConfiguration.objects.count()
 
-        for accessor in ('passport_id', 'lti_1p3_client_id', 'lti_1p3_public_jwk'):
-            with self.assertRaises(ReusableConfigurationUnavailable):
-                getattr(placement, accessor)
-
-        with self.assertRaises(ReusableConfigurationUnavailable):
-            placement.get_runtime_identity()
-        with self.assertRaises(ReusableConfigurationUnavailable):
-            placement.get_lti_consumer()
+        with self.assertRaises(UnboundSelection):
+            resolve(xblock)
 
         placement.refresh_from_db()
         self.assertIsNone(placement.reusable_configuration_id)
@@ -747,21 +922,20 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         A converted row keeps its unassigned version: resolution never borrows the
         placement's version and never writes one back.
         """
-        configuration = make_reusable_configuration(version=None)
+        configuration = make_reusable_configuration(version=None, lti_1p3_launch_url=LAUNCH_URL)
+        xblock = make_xblock('lti_consumer', LtiConsumerXBlock, self.xblock_attributes)
+        xblock.reusable_configuration_id = str(configuration.passport_id)
         placement = LtiConfiguration.objects.create(
-            location='block-v1:course+test+2020+type@problem+block@unassigned-version',
+            location=xblock.scope_ids.usage_id,
             version=LtiConfiguration.LTI_1P3,
             config_store=LtiConfiguration.CONFIG_ON_DB,
             reusable_configuration=configuration,
         )
 
         self.assertEqual(placement.reusable_configuration_id, configuration.pk)
-        self.assertIsNone(placement.get_effective_version())
         with patch.object(ReusableLtiConfiguration, 'save') as save_mock:
-            with self.assertRaises(ReusableConfigurationUnavailable):
-                placement.get_runtime_identity()
-            with self.assertRaises(ReusableConfigurationUnavailable):
-                placement.get_lti_consumer()
+            with self.assertRaises(UnsupportedVersion):
+                resolve(xblock)
             save_mock.assert_not_called()
 
         configuration.refresh_from_db()
@@ -783,23 +957,47 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.reusable_configuration_db.lti_1p3_deployment_id = ''
         self.reusable_configuration_db.save()
         placement = LtiConfiguration.objects.get(pk=placement.pk)
-        self.assertEqual(placement.get_runtime_identity().deployment_id, "1")
+        self.assertEqual(
+            placement.get_lti_consumer(resolved_placement(self.reusable_configuration_db)).deployment_id,
+            "1",
+        )
 
         self.reusable_configuration_db.lti_1p3_deployment_id = 'deployment-7'
         self.reusable_configuration_db.save()
         placement = LtiConfiguration.objects.get(pk=placement.pk)
-        self.assertEqual(placement.get_runtime_identity().deployment_id, 'deployment-7')
+        self.assertEqual(
+            placement.get_lti_consumer(resolved_placement(self.reusable_configuration_db)).deployment_id,
+            'deployment-7',
+        )
 
     def test_effective_version_reads_the_reusable_configuration(self):
         """
-        A matching bound configuration's stored version is the effective version.
+        A placement bound to a registration of another version builds that version's consumer.
+
+        The removed get_effective_version read a stored version of record. The
+        registration's version now governs and the placement's stored version is neither
+        compared nor changed.
         """
         self.reusable_configuration_db.version = LtiConfiguration.LTI_1P1
+        self.reusable_configuration_db.lti_1p1_launch_url = LAUNCH_URL
+        self.reusable_configuration_db.lti_1p1_client_key = 'registration-key'
+        self.reusable_configuration_db.lti_1p1_client_secret = 'registration-secret'
         self.reusable_configuration_db.save()
         LtiConfiguration.objects.filter(pk=self.lti_1p3_config_db.pk).update(version=LtiConfiguration.LTI_1P1)
 
         placement = LtiConfiguration.objects.get(pk=self.lti_1p3_config_db.pk)
-        self.assertEqual(placement.get_effective_version(), LtiConfiguration.LTI_1P1)
+
+        with patch.object(LtiConfiguration, 'save') as save_mock:
+            consumer = placement.get_lti_consumer(
+                resolved_placement(self.reusable_configuration_db),
+            )
+            save_mock.assert_not_called()
+
+        self.assertIsInstance(consumer, LtiConsumer1p1)
+        self.assertEqual(consumer.oauth_key, 'registration-key')
+        self.assertEqual(consumer.lti_launch_url, LAUNCH_URL)
+        placement.refresh_from_db()
+        self.assertEqual(placement.version, LtiConfiguration.LTI_1P1)
 
     @ddt.data(
         (LtiConfiguration.LTI_1P1, LtiConfiguration.LTI_1P3),
@@ -810,9 +1008,21 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self, placement_version, configuration_version,
     ):
         """
-        A placement and its bound registration must agree on the protocol, in either direction.
+        The registration's version builds the consumer without changing either stored version.
+
+        The removed mismatch refusal is intentionally gone: the resolved version alone
+        decides the protocol, and both rows keep exactly what they stored.
         """
-        configuration = make_reusable_configuration(version=configuration_version)
+        if configuration_version == LtiConfiguration.LTI_1P1:
+            configuration = make_reusable_configuration(
+                version=LtiConfiguration.LTI_1P1,
+                generate_keys=False,
+                lti_1p1_launch_url=LAUNCH_URL,
+                lti_1p1_client_key='registration-key',
+                lti_1p1_client_secret='registration-secret',
+            )
+        else:
+            configuration = make_reusable_configuration(lti_1p3_launch_url=LAUNCH_URL)
         placement = LtiConfiguration.objects.create(
             location=f'block-v1:course+test+2020+type@problem+block@mismatch-{placement_version}',
             version=placement_version,
@@ -820,14 +1030,18 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
             reusable_configuration=configuration,
         )
 
-        self.assertEqual(placement.get_effective_version(), configuration_version)
-
         with patch.object(LtiConfiguration, 'save') as save_mock, \
                 patch.object(ReusableLtiConfiguration, 'save') as catalog_save_mock:
-            with self.assertRaises(ReusableConfigurationUnavailable):
-                placement.get_lti_consumer()
+            consumer = placement.get_lti_consumer(
+                resolved_placement(configuration, version=configuration_version),
+            )
             save_mock.assert_not_called()
             catalog_save_mock.assert_not_called()
+
+        if configuration_version == LtiConfiguration.LTI_1P1:
+            self.assertIsInstance(consumer, LtiConsumer1p1)
+        else:
+            self.assertEqual(consumer.client_id, configuration.lti_1p3_client_id)
 
         placement.refresh_from_db()
         configuration.refresh_from_db()
@@ -841,7 +1055,9 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.reusable_configuration_db.is_active = False
         self.reusable_configuration_db.save()
 
-        consumer = LtiConfiguration.objects.get(pk=self.lti_1p3_config_db.pk).get_lti_consumer()
+        consumer = LtiConfiguration.objects.get(pk=self.lti_1p3_config_db.pk).get_lti_consumer(
+            resolved_placement(self.reusable_configuration_db),
+        )
 
         self.assertEqual(consumer.client_id, 'database-client-id')
 
@@ -863,7 +1079,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
             reusable_configuration=configuration,
         )
 
-        consumer = placement.get_lti_consumer()
+        consumer = placement.get_lti_consumer(resolved_placement(configuration))
 
         self.assertEqual(consumer.client_id, 'reusable-client-id')
         self.assertEqual(consumer.deployment_id, 'deployment-7')
@@ -967,7 +1183,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         filter_mock.return_value = {
             'lti_1p3_launch_url': 'http://launch-url-from-config.example/launch',
         }
-        consumer = self.lti_1p3_config_external.get_lti_consumer()
+        consumer = self.lti_1p3_config_external.get_lti_consumer(self.resolved_external())
         self.assertEqual(consumer.launch_url, self.xblock.lti_1p3_launch_url)
 
     @patch('lti_consumer.models.get_external_config_from_filter')
@@ -989,7 +1205,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
             'lti_advantage_deep_linking_launch_url': 'http://launch-url-from-config.example/dl',
         }
 
-        consumer = self.lti_1p3_config_external.get_lti_consumer()
+        consumer = self.lti_1p3_config_external.get_lti_consumer(self.resolved_external())
 
         self.assertEqual(consumer.launch_url, self.xblock.lti_1p3_launch_url)
         self.assertEqual(

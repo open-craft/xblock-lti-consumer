@@ -7,13 +7,16 @@ return plaintext to allow easy testing/mocking.
 
 import json
 
-from opaque_keys.edx.keys import CourseKey
+from django.core.exceptions import ValidationError
+from opaque_keys import InvalidKeyError
+from opaque_keys.edx.keys import CourseKey, UsageKey
 
 from lti_consumer.lti_1p3.constants import LTI_1P3_ROLE_MAP
 
-from .exceptions import ReusableConfigurationUnavailable
+from .exceptions import MissingPublishedBlock, MissingServiceRow
 from .filters import get_external_config_from_filter
 from .models import CourseAllowPIISharingInLTIFlag, LtiConfiguration, LtiDlContentItem
+from .resolver import resolve, resolve_published
 from .utils import (
     get_cache_key,
     get_data_from_cache,
@@ -25,32 +28,6 @@ from .utils import (
 )
 
 
-def _get_or_create_local_lti_config(lti_version, block, config_store=LtiConfiguration.CONFIG_ON_XBLOCK):
-    """
-    Retrieve or create an LtiConfiguration for the block.
-
-    The lti_version parameter is treated as the source of truth, overriding
-    any stored version to allow XBlocks to control LTI version without DB updates.
-    """
-    lti_config, _ = LtiConfiguration.objects.get_or_create(location=block.scope_ids.usage_id)
-
-    # Batch updates. Keep placement bookkeeping separate from the bound registration's identity.
-    updates = {
-        'config_store': config_store,
-        'external_id': block.external_config,
-        # fallback on block lti_version if lti_version is None
-        'version': lti_version or block.lti_version,
-    }
-
-    # Only save if changed
-    if any(getattr(lti_config, key) != value for key, value in updates.items()):
-        for key, value in updates.items():
-            setattr(lti_config, key, value)
-        lti_config.save()
-
-    return lti_config
-
-
 def _get_config_by_config_id(config_id):
     """
     Gets the LTI config by its UUID config ID
@@ -58,82 +35,94 @@ def _get_config_by_config_id(config_id):
     return LtiConfiguration.objects.get(config_id=config_id)
 
 
-def get_launchable_configuration(config_id):
-    """Return the placement to launch with, refusing a missing or inactive registration.
-
-    External configurations own their lifecycle. Every other placement must already be
-    bound to a catalog registration; a launch never creates or attaches one.
+def get_placement_configuration(block):
     """
-    lti_config = _get_config_by_config_id(config_id)
-    if lti_config.config_store != LtiConfiguration.CONFIG_EXTERNAL:
-        registration = lti_config.bound_reusable_configuration()
-        if not registration.is_active:
-            raise ReusableConfigurationUnavailable("This LTI tool configuration is inactive.")
-    return lti_config
+    Return the block's existing placement service row.
 
-
-def _get_lti_config_for_block(block):
+    A runtime read never provisions: the row, its derived foreign key and the published
+    usage index are created by the publishing path, never by a launch, a callback, a
+    preview or a presentation read. A placement whose row is missing fails with its own
+    typed error instead of being reported as an unresolved selection.
     """
-    Retrieves or creates a LTI Configuration for a block.
+    try:
+        return LtiConfiguration.objects.get(location=block.scope_ids.usage_id)
+    except LtiConfiguration.DoesNotExist as exc:
+        raise MissingServiceRow(usage_key=block.scope_ids.usage_id) from exc
 
-    This wraps around `_get_or_create_local_lti_config` and handles the block and modulestore
-    bits of configuration.
+
+def get_placement_configuration_by_config_id(config_id):
+    """Return the placement service row a callback addresses, without creating one."""
+    try:
+        return _get_config_by_config_id(config_id)
+    except (LtiConfiguration.DoesNotExist, ValidationError) as exc:
+        raise MissingServiceRow() from exc
+
+
+def get_placement_configuration_by_usage_id(usage_id):
+    """Return the placement service row a callback addresses by block, without creating one."""
+    try:
+        return LtiConfiguration.objects.get(location=UsageKey.from_string(str(usage_id)))
+    except (LtiConfiguration.DoesNotExist, InvalidKeyError) as exc:
+        raise MissingServiceRow(usage_key=usage_id) from exc
+
+
+def resolve_published_placement(config_id):
     """
-    if block.config_type == 'database':
-        lti_config = _get_or_create_local_lti_config(
-            block.lti_version,
-            block,
-            LtiConfiguration.CONFIG_ON_DB,
-        )
-    elif block.config_type == 'external':
-        config = get_external_config_from_filter(
-            {"course_key": block.scope_ids.usage_id.context_key},
-            block.external_config
-        )
-        lti_config = _get_or_create_local_lti_config(
-            config.get("version"),
-            block,
-            LtiConfiguration.CONFIG_EXTERNAL,
-        )
-    else:
-        lti_config = _get_or_create_local_lti_config(
-            block.lti_version,
-            block,
-            LtiConfiguration.CONFIG_ON_XBLOCK,
-        )
-    return lti_config
+    Return the placement row and its published-branch resolution for a callback.
+
+    A location-less row is a standalone service row, not an XBlock placement: it has no
+    published branch to resolve, so the read fails with the published-branch error before
+    any modulestore work instead of dereferencing a missing usage key. Standalone support
+    is a release decision, never a fallback here.
+    """
+    placement = get_placement_configuration_by_config_id(config_id)
+    if placement.location is None:
+        raise MissingPublishedBlock(placement.location)
+    return placement, resolve_published(placement.location)
 
 
 def config_id_for_block(block):
     """
-    Returns the externally facing config_id of the LTI Configuration used by this block,
-    creating one if required. That ID is suitable for use in launch data or get_consumer.
+    Returns the externally facing config_id of the placement this block serves.
+
+    The row is read, never created: no runtime read provisions service state. That ID is
+    suitable for use in launch data or get_consumer.
     """
-    config = _get_lti_config_for_block(block)
-    return config.config_id
+    return get_placement_configuration(block).config_id
+
+
+def get_lti_consumer_for_block(block):
+    """
+    Return the LTI consumer the caller's branch resolves for this block.
+
+    The block handed in is already from the branch being served, so a learner launch
+    builds the published consumer while Studio preview builds the draft one.
+    """
+    return get_placement_configuration(block).get_lti_consumer(resolve(block))
 
 
 def get_lti_consumer(config_id):
     """
-    Retrieves an LTI Consumer instance for a given configuration.
+    Retrieves the LTI Consumer instance for a placement-addressed service callback.
 
-    Returns an instance of LtiConsumer1p1 or LtiConsumer1p3 depending
-    on the configuration.
+    A callback resolves the published branch only: a draft selection or override never
+    reaches a service callback, and nothing is created or repaired on the way.
     """
-    # Return an instance of LTI 1.1 or 1.3 consumer, depending
-    # on the configuration stored in the model.
-    return _get_config_by_config_id(config_id).get_lti_consumer()
+    placement, resolved = resolve_published_placement(config_id)
+    return placement.get_lti_consumer(resolved)
 
 
-def get_lti_1p3_launch_info(
-    launch_data,
-):
+def get_lti_1p3_launch_info(launch_data, resolved):
     """
     Retrieves the Client ID, Keyset URL and other urls used to configure a LTI tool.
+
+    ``resolved`` is the caller branch's resolved placement; the registration it names is
+    the only identity source, so a setup URL never falls back to the derived foreign key or
+    to the retained passport table.
     """
     # Retrieve LTI Config and consumer
-    lti_config = _get_config_by_config_id(launch_data.config_id)
-    lti_consumer = lti_config.get_lti_consumer()
+    lti_config = get_placement_configuration_by_config_id(launch_data.config_id)
+    lti_consumer = lti_config.get_lti_consumer(resolved)
 
     # Check if deep Linking is available, if so, add some extra context:
     # Deep linking launch URL, and if deep linking is already configured
@@ -156,19 +145,19 @@ def get_lti_1p3_launch_info(
         if dl_content_items.exists():
             deep_linking_content_items = [item.attributes for item in dl_content_items]
 
-    # Display LTI launch information from external configuration.
+    # Display LTI launch information from external configuration,
     # if an external configuration is being used.
-    if lti_config.config_store == lti_config.CONFIG_EXTERNAL:
+    if resolved.external:
         external_config = get_external_config_from_filter({}, lti_config.external_id)
         config_id = lti_config.external_id.replace(':', '/')
         client_id = external_config.get('lti_1p3_client_id')
         deployment_id = external_config.get('lti_1p3_deployment_id', "1")
     else:
-        # Identity comes from the bound reusable configuration only, already validated
-        # and parsed once when the consumer was built.
-        config_id = lti_config.passport_id
-        client_id = lti_consumer.client_id
-        deployment_id = lti_consumer.deployment_id
+        # Identity comes from the resolved registration only.
+        identity = resolved.configuration.get_runtime_identity()
+        config_id = resolved.configuration.passport_id
+        client_id = identity.client_id
+        deployment_id = identity.deployment_id
 
     # Return LTI launch information for end user configuration
     return {
@@ -187,12 +176,16 @@ def get_lti_1p3_launch_start_url(
     launch_data,
     deep_link_launch=False,
     dl_content_id=None,
+    resolved=None,
 ):
     """
     Computes and retrieves the LTI URL that starts the OIDC flow.
+
+    A caller that already holds the caller branch's resolution passes it; a
+    placement-addressed callback resolves the published branch instead.
     """
-    # Retrieve LTI consumer
-    lti_consumer = get_launchable_configuration(launch_data.config_id).get_lti_consumer()
+    placement, resolved = _launch_placement(launch_data, resolved)
+    lti_consumer = placement.get_lti_consumer(resolved)
 
     # Include a message hint in the launch_data depending on LTI launch type
     # Case 1: Performs Deep Linking configuration flow. Triggered by staff users to
@@ -208,8 +201,16 @@ def get_lti_1p3_launch_start_url(
     return lti_consumer.prepare_preflight_url(launch_data)
 
 
+def _launch_placement(launch_data, resolved):
+    """Return the placement row and the resolution a launch or callback serves."""
+    if resolved is not None:
+        return get_placement_configuration_by_config_id(launch_data.config_id), resolved
+    return resolve_published_placement(launch_data.config_id)
+
+
 def get_lti_1p3_content_url(
     launch_data,
+    resolved=None,
 ):
     """
     Computes and returns which URL the LTI consumer should launch to.
@@ -219,17 +220,16 @@ def get_lti_1p3_content_url(
         a. No deep linking is set
         b. Deep Linking is configured, but a single ltiResourceLink was selected.
     2. The Deep Linking content presentation URL if there's more than one
-       Lti DL content in the database.
+        Lti DL content in the database.
     """
-    # Retrieve LTI consumer
-    lti_config = _get_config_by_config_id(launch_data.config_id)
+    placement, resolved = _launch_placement(launch_data, resolved)
 
     # List content items
-    content_items = lti_config.ltidlcontentitem_set.all()
+    content_items = placement.ltidlcontentitem_set.all()
 
     # If there's no content items, return normal LTI launch URL
     if not content_items.count():
-        return get_lti_1p3_launch_start_url(launch_data)
+        return get_lti_1p3_launch_start_url(launch_data, resolved=resolved)
 
     # If there's a single `ltiResourceLink` content, return the launch
     # url for that specific deep link
@@ -237,10 +237,11 @@ def get_lti_1p3_content_url(
         return get_lti_1p3_launch_start_url(
             launch_data,
             dl_content_id=content_items.get().id,
+            resolved=resolved,
         )
 
     # If there's more than one content item, return content presentation URL
-    return get_lti_deeplinking_content_url(lti_config.id, launch_data)
+    return get_lti_deeplinking_content_url(placement.id, launch_data)
 
 
 def get_deep_linking_data(deep_linking_id, config_id):

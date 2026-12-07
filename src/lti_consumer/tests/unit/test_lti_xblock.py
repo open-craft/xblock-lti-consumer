@@ -22,9 +22,11 @@ from xblock.validation import Validation
 
 from lti_consumer.api import config_id_for_block
 from lti_consumer.data import Lti1p3LaunchData
+from lti_consumer.lti_1p1.consumer import LtiConsumer1p1
 from lti_consumer.exceptions import LtiError
 from lti_consumer.lti_1p3.tests.utils import create_jwt
 from lti_consumer.lti_xblock import LtiConsumerXBlock, parse_handler_suffix, valid_config_type_values
+from lti_consumer.resolver import resolve
 from lti_consumer.models import LtiConfiguration, ReusableLtiConfiguration
 from lti_consumer.tests import test_utils
 from lti_consumer.tests.test_utils import (
@@ -44,6 +46,51 @@ HTML_LAUNCH_MODAL_BUTTON = 'btn-lti-modal'
 HTML_LAUNCH_NEW_WINDOW_BUTTON = 'btn-lti-new-window'
 HTML_IFRAME = '<iframe'
 STUDIO_CUSTOM_PARAMETER_ERROR = 'Custom Parameters should be strings in "x=y" format.'
+
+TOOL_LAUNCH_URL = 'http://tool.example/launch'
+TOOL_1P1_LAUNCH_URL = 'http://tool.example/1p1'
+
+
+def make_registration_fields(**overrides):
+    """Return the registration fields a launchable placement needs, with test overrides.
+
+    The registration owns every default, so a test that wants an incomplete or inactive
+    registration passes its own value rather than editing a shared fixture.
+    """
+    fields = {
+        'lti_1p3_launch_url': TOOL_LAUNCH_URL,
+        'lti_1p3_oidc_url': 'http://tool.example/oidc',
+        'lti_1p1_launch_url': TOOL_1P1_LAUNCH_URL,
+        'lti_1p1_client_key': 'test-key',
+        'lti_1p1_client_secret': 'test-secret',
+    }
+    fields.update(overrides)
+    return fields
+
+
+def make_bound_placement(block, version=ReusableLtiConfiguration.LTI_1P3, **registration_overrides):
+    """Select one registration on the block and create the placement row it serves.
+
+    Runtime reads never provision: the publishing path creates the service row and the
+    block's selection, so every launch, presentation, preview and callback test starts
+    from both instead of expecting a read to write them.
+    """
+    configuration = make_reusable_configuration(
+        version=version,
+        **make_registration_fields(**registration_overrides),
+    )
+    block.reusable_configuration_id = str(configuration.passport_id)
+    block.save()
+    LtiConfiguration.objects.filter(location=block.scope_ids.usage_id).delete()
+    placement = LtiConfiguration.objects.create(
+        location=block.scope_ids.usage_id,
+        # The placement column is required by the retained schema; runtime reads take the
+        # version from the registration, never from this column.
+        version=version or LtiConfiguration.LTI_1P1,
+        config_store=LtiConfiguration.CONFIG_ON_XBLOCK,
+        reusable_configuration=configuration,
+    )
+    return placement, configuration
 
 
 class TestLtiConsumerXBlock(TestBaseWithPatch):
@@ -79,6 +126,10 @@ class TestLtiConsumerXBlock(TestBaseWithPatch):
         self.compat.get_external_id_for_user.return_value = "12345"
         self.compat.get_user_course_forum_role.return_value = None
 
+    def bind_placement(self, version=ReusableLtiConfiguration.LTI_1P3, **registration_overrides):
+        """Select a registration on this block and create the placement row it serves."""
+        return make_bound_placement(self.xblock, version, **registration_overrides)
+
 
 class TestGetEffectiveLtiVersion(TestLtiConsumerXBlock):
     """
@@ -99,10 +150,11 @@ class TestGetEffectiveLtiVersion(TestLtiConsumerXBlock):
             self.assertEqual(self.xblock.get_resolved_lti_version(), "lti_1p3")
             mock_filter.assert_called_once()
 
-    def test_falls_back_to_lti_version_when_no_external_version(self):
+    def test_returns_none_when_external_config_has_no_version(self):
         """
-        When external config has no "version" key, fall back to
-        self.lti_version.
+        An external configuration without a "version" key resolves no version.
+
+        The block's own lti_version is never a source, so there is nothing to fall back to.
         """
         self.xblock.config_type = "external"
         self.xblock.external_config = "test-plugin:test-id"
@@ -110,12 +162,12 @@ class TestGetEffectiveLtiVersion(TestLtiConsumerXBlock):
 
         with patch("lti_consumer.lti_xblock.get_external_config_from_filter") as mock_filter:
             mock_filter.return_value = {"lti_1p3_client_id": "test"}
-            self.assertEqual(self.xblock.get_resolved_lti_version(), "lti_1p1")
+            self.assertIsNone(self.xblock.get_resolved_lti_version())
 
-    def test_falls_back_on_filter_exception(self):
+    def test_returns_none_on_filter_exception(self):
         """
-        When get_external_config_from_filter raises, fall back to
-        self.lti_version instead of propagating the exception.
+        When get_external_config_from_filter raises, no version is reported instead of
+        falling back to the block's own lti_version.
         """
         self.xblock.config_type = "external"
         self.xblock.external_config = "test-plugin:test-id"
@@ -123,8 +175,26 @@ class TestGetEffectiveLtiVersion(TestLtiConsumerXBlock):
 
         with patch("lti_consumer.lti_xblock.get_external_config_from_filter") as mock_filter:
             mock_filter.side_effect = Exception("Filter service unavailable")
-            version = self.xblock.get_resolved_lti_version()
-            self.assertEqual(version, "lti_1p1")
+            self.assertIsNone(self.xblock.get_resolved_lti_version())
+
+    def test_returns_the_selected_registration_version(self):
+        """
+        A reusable placement takes its version from the selected registration, even when
+        the block stores a different value.
+        """
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P3)
+        self.xblock.lti_version = "lti_1p1"
+
+        self.assertEqual(self.xblock.get_resolved_lti_version(), "lti_1p3")
+
+    def test_returns_none_when_no_registration_is_selected(self):
+        """
+        An authoring surface gets no version for an unbound placement instead of the
+        block's own stored lti_version.
+        """
+        self.xblock.lti_version = "lti_1p3"
+
+        self.assertIsNone(self.xblock.get_resolved_lti_version())
 
 
 class TestResolveExternalConfigVersion(TestLtiConsumerXBlock):
@@ -896,22 +966,20 @@ class TestGetLti1p1Consumer(TestLtiConsumerXBlock):
     """
     Unit tests for LtiConsumerXBlock.get_lti_consumer()
     """
-    @patch('lti_consumer.lti_xblock.LtiConsumerXBlock.course')
     @patch('lti_consumer.models.LtiConsumer1p1')
-    def test_lti_1p1_consumer_created(self, mock_lti_consumer, mock_course):
+    def test_lti_1p1_consumer_created(self, mock_lti_consumer):
         """
-        Test LtiConsumer1p1 is created with the launch_url, oauth_key, and oauth_secret
+        Test LtiConsumer1p1 is created with the registration's launch URL, key and secret.
+
+        The block's own launch_url field and the legacy course passport are not sources.
         """
-        provider = 'lti_provider'
-        key = 'test'
-        secret = 'secret'
-        self.xblock.lti_id = provider
-        type(mock_course).lti_passports = PropertyMock(return_value=[f"{provider}:{key}:{secret}"])
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1)
+        self.xblock.launch_url = 'http://block.example/never-read'
 
         with patch('lti_consumer.plugin.compat.load_enough_xblock', return_value=self.xblock):
             self.xblock.get_lti_consumer()
 
-        mock_lti_consumer.assert_called_with(self.xblock.launch_url, key, secret)
+        mock_lti_consumer.assert_called_with(TOOL_1P1_LAUNCH_URL, 'test-key', 'test-secret')
 
 
 class TestExtractRealUserData(TestLtiConsumerXBlock):
@@ -1046,6 +1114,11 @@ class TestStudentView(TestLtiConsumerXBlock):
     Unit tests for LtiConsumerXBlock.student_view()
     """
 
+    def setUp(self):
+        super().setUp()
+        # Presentation reads the selected registration's consumer, never a provisioning read.
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1)
+
     def test_has_score_false(self):
         """
         Test `has_score` is True
@@ -1059,10 +1132,81 @@ class TestStudentView(TestLtiConsumerXBlock):
         """
         Test `has_score` is True and `weight` has been configured
         """
-        self.xblock.has_score = True
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, enable_grading=True)
         fragment = self.xblock.student_view({})
 
         self.assertIn(HTML_PROBLEM_PROGRESS, fragment.content)
+
+    def test_has_score_comes_from_the_registration_not_the_block_field(self):
+        """
+        The rendered grading switch is the registration's: the block's own field cannot
+        turn progress rendering on for a reusable placement.
+        """
+        self.xblock.has_score = True
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, enable_grading=False)
+        fragment = self.xblock.student_view({})
+
+        self.assertNotIn(HTML_PROBLEM_PROGRESS, fragment.content)
+
+    def test_presentation_renders_the_registration_defaults(self):
+        """
+        Display name, launch target, heights and button text are rendered from the
+        registration, not from the block's own fields.
+        """
+        self.xblock.display_name = 'Block display name'
+        self.xblock.launch_target = 'new_window'
+        self.xblock.inline_height = 5
+        self.xblock.modal_height = 5
+        self.xblock.modal_width = 5
+        self.xblock.button_text = 'Block button'
+        self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P1,
+            display_name='Registration name',
+            open_tool_in='iframe',
+            inline_height=640,
+            modal_height=60,
+            modal_width=70,
+            launch_button_text='Registration button',
+        )
+
+        context = self.xblock._get_context_for_template()  # pylint: disable=protected-access
+
+        self.assertEqual(context['display_name'], 'Registration name')
+        self.assertEqual(context['launch_target'], 'iframe')
+        self.assertEqual(context['inline_height'], 640)
+        self.assertEqual(context['modal_width'], 70)
+        self.assertEqual(context['modal_vertical_offset'], 20)
+        self.assertEqual(context['modal_horizontal_offset'], 15)
+        self.assertEqual(context['button_text'], 'Registration button')
+
+    def test_presentation_keeps_explicit_falsy_overrides(self):
+        """
+        An explicit placement override decides by presence: a tool hidden, grading off, a
+        zero weight and an empty button text are rendered exactly as overridden.
+        """
+        self.xblock.display_name = 'Block display name'
+        self.xblock.hide_launch = False
+        self.xblock.has_score = True
+        self.xblock.weight = 7
+        self.xblock.button_text = 'Block button'
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1)
+        self.xblock.placement_overrides = {
+            'hide_launch': True,
+            'has_score': False,
+            'weight': 0,
+            'button_text': '',
+            'inline_height': 0,
+        }
+        self.xblock.save()
+
+        context = self.xblock._get_context_for_template()  # pylint: disable=protected-access
+
+        self.assertTrue(context['hide_launch'])
+        self.assertFalse(context['has_score'])
+        self.assertEqual(context['weight'], 0)
+        self.assertEqual(context['button_text'], '')
+        self.assertEqual(context['inline_height'], 0)
+        self.assertIsNone(self.xblock.max_score())
 
     def test_launch_target_iframe(self):
         """
@@ -1079,7 +1223,7 @@ class TestStudentView(TestLtiConsumerXBlock):
         """
         Test when `launch_target` is modal
         """
-        self.xblock.launch_target = 'modal'
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, open_tool_in='modal')
         fragment = self.xblock.student_view({})
 
         self.assertIn(HTML_LAUNCH_MODAL_BUTTON, fragment.content)
@@ -1090,31 +1234,68 @@ class TestStudentView(TestLtiConsumerXBlock):
         """
         Test when `launch_target` is iframe
         """
-        self.xblock.launch_target = 'new_window'
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, open_tool_in='new_window')
         fragment = self.xblock.student_view({})
 
         self.assertIn(HTML_LAUNCH_NEW_WINDOW_BUTTON, fragment.content)
         self.assertNotIn(HTML_LAUNCH_MODAL_BUTTON, fragment.content)
         self.assertNotIn(HTML_IFRAME, fragment.content)
 
-    def test_no_launch_url(self):
+    def test_launch_url_comes_from_the_registration(self):
         """
-        Test `launch_url` has not been configured
+        The LTI 1.1 launch URL a learner sees is the registration's, not the block's field.
         """
-        self.xblock.launch_url = ''
+        self.xblock.launch_url = 'http://block.example/never-read'
+        context = self.xblock._get_context_for_template()  # pylint: disable=protected-access
+
+        self.assertEqual(context['launch_url'], TOOL_1P1_LAUNCH_URL)
+
+    def test_registration_without_a_launch_url_renders_a_launch_error(self):
+        """
+        An incomplete registration is reported instead of rendered: the block's own
+        launch_url field cannot fill the gap.
+        """
+        self.xblock.launch_url = 'http://block.example/never-read'
+        self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P1,
+            lti_1p1_launch_url='',
+        )
         fragment = self.xblock.student_view({})
 
-        self.assertIn(HTML_ERROR_MESSAGE, fragment.content)
+        self.assertIn('There was an error while launching the LTI tool', fragment.content)
+        self.assertIn('The selected reusable configuration is incomplete.', fragment.content)
+        self.assertNotIn(HTML_IFRAME, fragment.content)
 
-    def test_no_launch_url_hide_launch_true(self):
+    def test_hide_launch_hides_a_complete_registration_launch(self):
         """
-        Test `launch_url` has not been configured and `hide_launch` is True
+        `hide_launch` hides a launch that resolves; it does not hide a resolution failure.
+
+        The rendered switch is the registration's (or its placement override's), not the
+        block's own field.
         """
-        self.xblock.launch_url = ''
-        self.xblock.hide_launch = True
+        self.xblock.hide_launch = False
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, hide_external_tool=True)
         fragment = self.xblock.student_view({})
 
         self.assertNotIn(HTML_ERROR_MESSAGE, fragment.content)
+        self.assertNotIn(HTML_IFRAME, fragment.content)
+
+    def test_pii_sharing_ignores_non_allowlisted_placement_overrides(self):
+        """
+        The PII policy is not an allowlisted setting: a placement override cannot widen or
+        narrow what the block shares, and the course gate still decides.
+        """
+        self.xblock.ask_to_send_email = True
+        self.xblock.ask_to_send_username = False
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1)
+        self.xblock.placement_overrides = {'ask_to_send_email': False, 'ask_to_send_username': True}
+        self.xblock.save()
+
+        with patch.object(LtiConsumerXBlock, 'get_pii_sharing_enabled', return_value=True):
+            context = self.xblock._get_context_for_template()  # pylint: disable=protected-access
+
+        self.assertTrue(context['ask_to_send_email'])
+        self.assertFalse(context['ask_to_send_username'])
 
     def test_author_view(self):
         """
@@ -1126,32 +1307,136 @@ class TestStudentView(TestLtiConsumerXBlock):
         )
 
 
+class TestExternalPresentation(TestLtiConsumerXBlock):
+    """
+    An external configuration keeps the block's own presentation and grading sources.
+    """
+
+    externals = {
+        'version': 'lti_1p1',
+        'lti_1p1_launch_url': 'http://external.example/launch',
+        'lti_1p1_client_key': 'external-key',
+        'lti_1p1_client_secret': 'external-secret',
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.xblock.config_type = 'external'
+        self.xblock.external_config = 'test:external'
+        LtiConfiguration.objects.create(
+            location=self.xblock.scope_ids.usage_id,
+            version=LtiConfiguration.LTI_1P1,
+            config_store=LtiConfiguration.CONFIG_EXTERNAL,
+            external_id='test:external',
+        )
+
+    def test_external_presentation_renders_the_block_fields(self):
+        """
+        Every allowlisted presentation row is still the block's own field in external mode.
+        """
+        self.xblock.display_name = 'Block name'
+        self.xblock.hide_launch = True
+        self.xblock.has_score = True
+        self.xblock.weight = 3
+        self.xblock.inline_height = 321
+        self.xblock.button_text = 'Block button'
+
+        with patch(
+            'lti_consumer.lti_xblock.get_external_config_from_filter',
+            return_value=self.externals,
+        ), patch(
+            'lti_consumer.models.get_external_config_from_filter',
+            return_value=self.externals,
+        ):
+            context = self.xblock._get_context_for_template()  # pylint: disable=protected-access
+
+        self.assertEqual(context['launch_url'], 'http://external.example/launch')
+        self.assertEqual(context['display_name'], 'Block name')
+        self.assertTrue(context['hide_launch'])
+        self.assertTrue(context['has_score'])
+        self.assertEqual(context['weight'], 3)
+        self.assertEqual(context['inline_height'], 321)
+        self.assertEqual(context['button_text'], 'Block button')
+
+    def test_external_grading_reads_the_block_fields(self):
+        """
+        An external placement's gradebook maximum stays the block's own grading fields.
+        """
+        self.xblock.has_score = True
+        self.xblock.weight = 3
+
+        with patch(
+            'lti_consumer.lti_xblock.get_external_config_from_filter',
+            return_value=self.externals,
+        ), patch(
+            'lti_consumer.models.get_external_config_from_filter',
+            return_value=self.externals,
+        ):
+            self.assertEqual(self.xblock.max_score(), 3)
+
+    def test_external_custom_parameters_stay_the_block_list(self):
+        """
+        An external placement's custom parameters are the block's own list and switch.
+        """
+        self.xblock.custom_parameters = ['block=value']
+        self.xblock.enable_processors = False
+
+        with patch.object(LtiConsumerXBlock, 'get_parameter_processors', return_value=[]) as processors:
+            parameters = self.xblock.get_lti_1p3_custom_parameters(resolve(self.xblock))
+
+        self.assertEqual(parameters, {'block': 'value'})
+        processors.assert_called_once_with(False)
+
+
 class TestLaunchDenialHandling(TestLtiConsumerXBlock):
     """Runtime launch denials surface as controlled responses, not exceptions."""
 
-    def _bind(self, version, is_active=True, placement_version=None):
-        """Bind this block's placement to a registration with the given state."""
-        configuration = make_reusable_configuration(version=version, is_active=is_active)
-        LtiConfiguration.objects.create(
-            location=self.xblock.scope_ids.usage_id,
-            version=placement_version or LtiConfiguration.LTI_1P1,
-            config_store=LtiConfiguration.CONFIG_ON_XBLOCK,
-            reusable_configuration=configuration,
-        )
-        return configuration
+    def setUp(self):
+        super().setUp()
+        # Service callbacks resolve the published branch; this block is that branch.
+        published_patcher = patch('lti_consumer.plugin.compat.load_published_xblock')
+        self.addCleanup(published_patcher.stop)
+        published_patcher.start().return_value = self.xblock
 
-    def test_the_lti_1p1_launch_handler_denies_a_missing_binding_without_creating_one(self):
+    def _bind(self, version, is_active=True, **registration_overrides):
+        """Select a registration with the given state on this block and serve its row."""
+        return self.bind_placement(
+            version=version,
+            is_active=is_active,
+            **registration_overrides,
+        )
+
+    def test_the_lti_1p1_launch_handler_denies_a_missing_service_row_without_creating_one(self):
         """
-        A launch refuses an unbound placement and never creates a registration.
+        A launch of a published placement with no service row is denied, not provisioned.
+
+        The runtime read used to create the row; now the publishing path owns it and the
+        read reports its absence.
         """
         before = ReusableLtiConfiguration.objects.count()
+        self.xblock.reusable_configuration_id = ''
+        self.xblock.save()
 
         response = self.xblock.lti_launch_handler(make_request('', 'GET'))
 
         self.assertEqual(response.status_code, 403)
         self.assertEqual(ReusableLtiConfiguration.objects.count(), before)
-        placement = LtiConfiguration.objects.get(location=self.xblock.scope_ids.usage_id)
-        self.assertIsNone(placement.reusable_configuration_id)
+        self.assertFalse(LtiConfiguration.objects.filter(location=self.xblock.scope_ids.usage_id).exists())
+
+    def test_the_lti_1p1_launch_handler_denies_an_unbound_placement(self):
+        """
+        A placement with a service row but no selected registration is denied by name.
+
+        The handler catches the typed resolution error; it never surfaces as a 500.
+        """
+        self._bind(version=ReusableLtiConfiguration.LTI_1P1)
+        self.xblock.reusable_configuration_id = ''
+        self.xblock.save()
+
+        response = self.xblock.lti_launch_handler(make_request('', 'GET'))
+
+        self.assertEqual(response.status_code, 403)
+        self.assertIn('no reusable configuration selected', response.text)
 
     def test_the_lti_1p1_launch_handler_denies_an_unassigned_version(self):
         """
@@ -1180,11 +1465,12 @@ class TestLaunchDenialHandling(TestLtiConsumerXBlock):
         """
         self.xblock.lti_version = 'lti_1p3'
         self.xblock.save()
-        self._bind(version=None, placement_version=LtiConfiguration.LTI_1P3)
+        self._bind(version=None)
 
-        response = self.xblock.lti_1p3_access_token(make_request('', 'POST'))
-
-        self.assertEqual(response.status_code, 404)
+        # The published endpoint owns the response: it cannot resolve a version, so it
+        # raises Http404 exactly as it does for every other unresolvable placement.
+        with self.assertRaises(Http404):
+            self.xblock.lti_1p3_access_token(make_request('', 'POST'))
 
     def test_the_student_view_denies_an_unusable_registration(self):
         """
@@ -1192,7 +1478,7 @@ class TestLaunchDenialHandling(TestLtiConsumerXBlock):
         """
         self.xblock.lti_version = 'lti_1p3'
         self.xblock.save()
-        self._bind(version=None, placement_version=LtiConfiguration.LTI_1P3)
+        self._bind(version=None)
 
         with patch.object(LtiConsumerXBlock, 'get_pii_sharing_enabled', return_value=False):
             fragment = self.xblock.student_view({})
@@ -1205,56 +1491,96 @@ class TestLaunchDenialHandling(TestLtiConsumerXBlock):
         """
         self.xblock.lti_version = 'lti_1p3'
         self.xblock.save()
-        self._bind(version=None, placement_version=LtiConfiguration.LTI_1P3)
+        self._bind(version=None)
 
         with patch.object(LtiConsumerXBlock, 'get_pii_sharing_enabled', return_value=False):
             fragment = self.xblock.author_view({})
 
         self.assertIn('There was an error while launching the LTI tool', fragment.content)
 
-    def test_the_lti_1p1_launch_handler_denies_a_catalog_lti_1p3_mismatch(self):
+    def test_the_student_view_renders_the_registration_version_not_the_block_field(self):
         """
-        A placement toggled to LTI 1.1 does not send an LTI 1.3 catalog registration to 1.1.
-        """
-        self.xblock.lti_version = 'lti_1p1'
-        self.xblock.save()
-        self._bind(version=LtiConfiguration.LTI_1P3)
+        A reusable placement has one version, the selected registration's.
 
-        response = self.xblock.lti_launch_handler(make_request('', 'GET'))
-
-        self.assertEqual(response.status_code, 403)
-        self.assertIn('There was an error while launching the LTI tool', response.text)
-
-    def test_the_student_view_denies_a_catalog_lti_1p1_mismatch(self):
-        """
-        A placement authored as LTI 1.3 does not render against an LTI 1.1 catalog registration.
+        The placement-level version mismatch this class used to deny no longer exists:
+        toggling the block field does not move a placement to another registration.
         """
         self.xblock.lti_version = 'lti_1p3'
         self.xblock.save()
-        self._bind(version=LtiConfiguration.LTI_1P1, placement_version=LtiConfiguration.LTI_1P3)
+        self._bind(version=ReusableLtiConfiguration.LTI_1P1)
 
         with patch.object(LtiConsumerXBlock, 'get_pii_sharing_enabled', return_value=False):
             fragment = self.xblock.student_view({})
 
-        self.assertIn('There was an error while launching the LTI tool', fragment.content)
+        self.assertEqual(self.xblock.get_resolved_lti_version(), 'lti_1p1')
+        self.assertNotIn('There was an error while launching the LTI tool', fragment.content)
 
-    def test_the_result_service_handler_denies_a_version_mismatch(self):
+    def test_the_lti_1p1_launch_handler_denies_a_lti_1p3_placement_without_building_it(self):
         """
-        Outcomes fail closed in both mismatch directions instead of building the wrong consumer.
+        The LTI 1.1 launch form refuses a placement resolved to another version before a
+        service row is read or a consumer is built, so no 1.3 tool is ever constructed.
         """
-        for placement_version, configuration_version in (
-            (LtiConfiguration.LTI_1P1, LtiConfiguration.LTI_1P3),
-            (LtiConfiguration.LTI_1P3, LtiConfiguration.LTI_1P1),
+        self._bind(version=ReusableLtiConfiguration.LTI_1P3)
+
+        with patch.object(LtiConfiguration, 'get_lti_consumer', autospec=True) as get_lti_consumer, \
+                patch('lti_consumer.api.get_placement_configuration') as get_placement:
+            response = self.xblock.lti_launch_handler(make_request('', 'GET'))
+
+        self.assertEqual(response.status_code, 403)
+        self.assertIn('not configured for LTI 1.1', response.text)
+        get_lti_consumer.assert_not_called()
+        get_placement.assert_not_called()
+
+    def test_the_result_service_handler_denies_an_unbound_placement(self):
+        """
+        An unbound placement denies the result callback with a 404, not a 500.
+        """
+        self._bind(version=ReusableLtiConfiguration.LTI_1P1)
+        self.xblock.reusable_configuration_id = ''
+        self.xblock.save()
+
+        response = self.xblock.result_service_handler(make_request('', 'GET'))
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_the_result_service_handler_denies_a_lti_1p3_registration(self):
+        """
+        A placement resolved to LTI 1.3 has no LTI 1.1 result credentials.
+
+        The handler fails closed instead of calling the 1.1-only outcome setter on a 1.3
+        consumer, which used to raise AttributeError out of the handler.
+        """
+        self._bind(version=ReusableLtiConfiguration.LTI_1P3)
+
+        response = self.xblock.result_service_handler(make_request('', 'GET'))
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_the_result_service_handler_denies_an_unusable_external_configuration(self):
+        """
+        Outcomes fail closed when an external configuration supplies no usable version.
+
+        The placement/registration version mismatch this test used to cover is gone: a
+        reusable placement's version is its registration's, so no mismatch can arise.
+        """
+        LtiConfiguration.objects.filter(location=self.xblock.scope_ids.usage_id).delete()
+        self.xblock.config_type = 'external'
+        self.xblock.external_config = 'test:external'
+        self.xblock.save()
+        LtiConfiguration.objects.create(
+            location=self.xblock.scope_ids.usage_id,
+            version=LtiConfiguration.LTI_1P1,
+            config_store=LtiConfiguration.CONFIG_EXTERNAL,
+            external_id='test:external',
+        )
+
+        with patch(
+            'lti_consumer.models.get_external_config_from_filter',
+            return_value={'version': 'lti_1p2'},
         ):
-            with self.subTest(placement=placement_version, configuration=configuration_version):
-                LtiConfiguration.objects.filter(location=self.xblock.scope_ids.usage_id).delete()
-                self.xblock.lti_version = placement_version
-                self.xblock.save()
-                self._bind(version=configuration_version, placement_version=placement_version)
+            response = self.xblock.result_service_handler(make_request('', 'GET'))
 
-                response = self.xblock.result_service_handler(make_request('', 'GET'))
-
-                self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.status_code, 404)
 
 
 @ddt.ddt
@@ -1275,13 +1601,18 @@ class TestLtiLaunchHandler(TestLtiConsumerXBlock):
         self.xblock.get_lti_consumer = Mock(return_value=self.mock_lti_consumer)
         self.xblock.due = timezone.now()
         self.xblock.graceperiod = timedelta(days=1)
-        configuration = make_reusable_configuration(version=LtiConfiguration.LTI_1P1)
-        LtiConfiguration.objects.create(
-            location=self.xblock.scope_ids.usage_id,
-            version=LtiConfiguration.LTI_1P1,
-            config_store=LtiConfiguration.CONFIG_ON_XBLOCK,
-            reusable_configuration=configuration,
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1)
+
+        # The handler builds the consumer from the one resolution it made for the
+        # placement, so the build is the seam under test.
+        consumer_patcher = patch.object(
+            LtiConfiguration,
+            'get_lti_consumer',
+            autospec=True,
+            return_value=self.mock_lti_consumer,
         )
+        self.addCleanup(consumer_patcher.stop)
+        self._consumer_patch = consumer_patcher.start()
 
         fake_user = Mock()
         fake_user_email = 'abc@example.com'
@@ -1379,6 +1710,71 @@ class TestLtiLaunchHandler(TestLtiConsumerXBlock):
         )
 
     @patch('lti_consumer.lti_xblock.LtiConsumerXBlock.anonymous_user_id', PropertyMock(return_value=FAKE_USER_ID))
+    @patch(
+        'lti_consumer.lti_xblock.LtiConsumerXBlock.get_settings',
+        return_value={'parameter_processors': ['lti_consumer.tests.test_utils:dummy_processor']},
+    )
+    def test_launch_parameters_come_from_the_registration(self, mock_get_settings):  # pylint: disable=unused-argument
+        """
+        The launch sends the registration's grading switch, custom parameters, display
+        name and processor switch, not the block's own fields.
+        """
+        self.xblock.has_score = False
+        self.xblock.enable_processors = False
+        self.xblock.custom_parameters = ['block=value']
+        self.xblock.display_name = 'Block name'
+        self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P1,
+            enable_grading=True,
+            custom_parameters=['registration=value'],
+            display_name='Registration name',
+            send_extra_parameters=True,
+        )
+
+        response = self.xblock.lti_launch_handler(make_request('', 'GET'))
+
+        self.assertEqual(response.status_code, 200)
+        self.mock_lti_consumer.set_outcome_service_url.assert_called_once()
+        parameters = self.mock_lti_consumer.set_custom_parameters.call_args[0][0]
+        self.assertEqual(parameters['custom_registration'], 'value')
+        self.assertEqual(parameters['custom_component_display_name'], 'Registration name')
+        self.assertNotIn('custom_block', parameters)
+        self.mock_lti_consumer.set_extra_claims.assert_called_with(
+            test_utils.dummy_processor(self.xblock)
+        )
+
+    @patch('lti_consumer.lti_xblock.LtiConsumerXBlock.anonymous_user_id', PropertyMock(return_value=FAKE_USER_ID))
+    @patch(
+        'lti_consumer.lti_xblock.LtiConsumerXBlock.get_settings',
+        return_value={'parameter_processors': ['lti_consumer.tests.test_utils:dummy_processor']},
+    )
+    def test_launch_keeps_an_explicit_empty_and_disabled_override(self, mock_get_settings):  # pylint: disable=unused-argument
+        """
+        An explicit placement override decides by presence: no grading, no custom
+        parameters and no processors are launched exactly as overridden.
+        """
+        self.xblock.has_score = True
+        self.xblock.enable_processors = True
+        self.xblock.custom_parameters = ['block=value']
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, enable_grading=True)
+        self.xblock.placement_overrides = {
+            'has_score': False,
+            'custom_parameters': [],
+            'enable_processors': False,
+        }
+        self.xblock.save()
+
+        response = self.xblock.lti_launch_handler(make_request('', 'GET'))
+
+        self.assertEqual(response.status_code, 200)
+        self.mock_lti_consumer.set_outcome_service_url.assert_not_called()
+        parameters = self.mock_lti_consumer.set_custom_parameters.call_args[0][0]
+        # The registration's own default name, with no custom parameters from either side.
+        self.assertEqual(parameters['custom_component_display_name'], 'LTI Consumer')
+        self.assertNotIn('custom_block', parameters)
+        self.mock_lti_consumer.set_extra_claims.assert_not_called()
+
+    @patch('lti_consumer.lti_xblock.LtiConsumerXBlock.anonymous_user_id', PropertyMock(return_value=FAKE_USER_ID))
     @ddt.idata(product([True, False], [True, False], [True, False], [True, False]))
     @ddt.unpack
     def test_lti_launch_pii_sharing(
@@ -1422,6 +1818,11 @@ class TestOutcomeServiceHandler(TestLtiConsumerXBlock):
     Unit tests for LtiConsumerXBlock.outcome_service_handler()
     """
 
+    def setUp(self):
+        super().setUp()
+        # Basic Outcomes is an LTI 1.1 service: it needs a resolved 1.1 registration.
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1)
+
     @patch('lti_consumer.outcomes.OutcomeService.handle_request')
     def test_handle_request_called(self, mock_handle_request):
         """
@@ -1434,6 +1835,137 @@ class TestOutcomeServiceHandler(TestLtiConsumerXBlock):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content_type, 'application/xml')
 
+    def test_the_outcome_handler_reuses_the_snapshotted_max_score(self):
+        """
+        Basic Outcomes publishes against the maximum resolved once for this request; the
+        service does not resolve grading a second time.
+        """
+        parse_body = patch(
+            'lti_consumer.outcomes.parse_grade_xml_body',
+            return_value=('msg-id', 'sourced-id', 0.5, 'replaceResultRequest'),
+        )
+        with patch.object(LtiConsumerXBlock, 'max_score', return_value=5) as max_score, \
+                patch.object(LtiConsumerXBlock, 'set_user_module_score') as set_score, \
+                patch.object(LtiConsumerXBlock, 'get_lti_1p1_user_from_user_id', return_value=Mock()), \
+                parse_body, \
+                patch('lti_consumer.outcomes.verify_oauth_body_signature', return_value=True):
+            response = self.xblock.outcome_service_handler(make_request('', 'POST'))
+
+        self.assertEqual(response.status_code, 200)
+        max_score.assert_called_once()
+        self.assertEqual(set_score.call_args[0][2], 5)
+
+    def test_the_outcome_handler_uses_the_resolved_deadline_setting(self):
+        """
+        Basic Outcomes uses the caller branch's deadline setting, not the block's field.
+        """
+        self.xblock.accept_grades_past_due = True
+        self.xblock.placement_overrides = {'accept_grades_past_due': False}
+        self.xblock.save()
+
+        with patch.object(LtiConsumerXBlock, 'is_past_due', return_value=True):
+            response = self.xblock.outcome_service_handler(make_request('', 'POST'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('Grade is past due', response.text)
+
+    def test_the_outcome_handler_uses_the_registration_deadline_default(self):
+        """
+        Without an override, the registration's own deadline default decides, so the
+        block's field cannot change grading for a reusable placement.
+        """
+        self.xblock.accept_grades_past_due = False
+        self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P1,
+            accept_grades_after_due_date=True,
+        )
+
+        with patch.object(LtiConsumerXBlock, 'is_past_due', return_value=True), \
+                patch('lti_consumer.outcomes.OutcomeService.handle_request', return_value='<xml/>') as handle:
+            response = self.xblock.outcome_service_handler(make_request('', 'POST'))
+
+        self.assertEqual(response.status_code, 200)
+        handle.assert_called_once()
+
+    def test_the_outcome_handler_denies_a_lti_1p3_registration(self):
+        """
+        A placement resolved to LTI 1.3 fails closed instead of reading 1.1 credentials.
+
+        The 1.3 consumer has no oauth_secret, so the handler must never reach the outcome
+        service with it.
+        """
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P3)
+
+        with patch('lti_consumer.outcomes.OutcomeService.handle_request') as mock_handle_request:
+            response = self.xblock.outcome_service_handler(make_request('', 'POST'))
+
+        self.assertEqual(response.status_code, 404)
+        mock_handle_request.assert_not_called()
+
+    def test_the_outcome_handler_denies_an_unbound_placement(self):
+        """
+        A placement that resolves no registration fails closed with a 404.
+        """
+        self.xblock.reusable_configuration_id = ''
+        self.xblock.save()
+
+        with patch('lti_consumer.outcomes.OutcomeService.handle_request') as mock_handle_request:
+            response = self.xblock.outcome_service_handler(make_request('', 'POST'))
+
+        self.assertEqual(response.status_code, 404)
+        mock_handle_request.assert_not_called()
+
+    def test_the_outcome_handler_builds_one_consumer_and_the_service_reuses_it(self):
+        """
+        One branch resolution decides the version, one consumer is built, and Basic
+        Outcomes verifies with that consumer's secret instead of resolving and building
+        again.
+        """
+        with patch(
+            'lti_consumer.resolver.resolve',
+            wraps=resolve,
+        ) as resolve_mock, patch.object(
+            LtiConfiguration,
+            'get_lti_consumer',
+            autospec=True,
+            side_effect=LtiConfiguration.get_lti_consumer,
+        ) as get_lti_consumer, patch(
+            'lti_consumer.outcomes.parse_grade_xml_body',
+            return_value=('msg-id', 'sourced-id', 0.5, 'replaceResultRequest'),
+        ), patch(
+            'lti_consumer.outcomes.verify_oauth_body_signature',
+            side_effect=ValueError('bad signature'),
+        ) as verify_oauth:
+            response = self.xblock.outcome_service_handler(make_request('', 'POST'))
+
+        self.assertEqual(response.status_code, 200)
+        resolve_mock.assert_called_once()
+        get_lti_consumer.assert_called_once()
+        # The secret verified with is the registration's, read from the consumer the
+        # handler built, so the service did not resolve and build a second one.
+        self.assertEqual(verify_oauth.call_args[0][1], 'test-secret')
+
+    def test_the_outcome_handler_builds_nothing_for_a_lti_1p3_registration(self):
+        """
+        The one resolution decides the version before any build, so a 1.3 registration is
+        denied without constructing a consumer or provisioning its services.
+        """
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P3)
+
+        with patch(
+            'lti_consumer.resolver.resolve',
+            wraps=resolve,
+        ) as resolve_mock, patch.object(
+            LtiConfiguration,
+            'get_lti_consumer',
+            autospec=True,
+        ) as get_lti_consumer:
+            response = self.xblock.outcome_service_handler(make_request('', 'POST'))
+
+        self.assertEqual(response.status_code, 404)
+        resolve_mock.assert_called_once()
+        get_lti_consumer.assert_not_called()
+
 
 class TestResultServiceHandler(TestLtiConsumerXBlock):
     """
@@ -1445,8 +1977,19 @@ class TestResultServiceHandler(TestLtiConsumerXBlock):
         self.lti_provider_key = 'test'
         self.lti_provider_secret = 'secret'
         self.xblock.accept_grades_past_due = True
-        self.mock_lti_consumer = Mock()
-        self.xblock.get_lti_consumer = Mock(return_value=self.mock_lti_consumer)
+        # The placement resolves a real LTI 1.1 registration; the handler builds that
+        # placement's consumer from the single resolution it made, so the build is the
+        # seam under test. The mock keeps the 1.1 consumer's interface.
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1)
+        self.mock_lti_consumer = Mock(spec=LtiConsumer1p1)
+        consumer_patcher = patch.object(
+            LtiConfiguration,
+            'get_lti_consumer',
+            autospec=True,
+            return_value=self.mock_lti_consumer,
+        )
+        self.addCleanup(consumer_patcher.stop)
+        self._consumer_patch = consumer_patcher.start()
 
         mock_user = Mock()
         mock_id = PropertyMock(return_value=1)
@@ -1487,6 +2030,59 @@ class TestResultServiceHandler(TestLtiConsumerXBlock):
         response = self.xblock.result_service_handler(make_request('', 'GET'))
 
         self.assertEqual(response.status_code, 404)
+
+    @patch('lti_consumer.lti_1p1.consumer.LtiConsumer1p1.verify_result_headers', Mock(return_value=True))
+    @patch('lti_consumer.lti_xblock.parse_handler_suffix')
+    @patch('lti_consumer.lti_xblock.parse_result_json', Mock(return_value=(1, 'comment')))
+    def test_put_result_reuses_the_snapshotted_max_score(self, mock_parse_suffix):
+        """
+        A PUT publishes against the maximum resolved once for this request, so grading is
+        never resolved a second time after the branch snapshot was taken.
+        """
+        mock_parse_suffix.return_value = FAKE_USER_ID
+        self.mock_lti_consumer.put_result.return_value = {}
+
+        with patch.object(LtiConsumerXBlock, 'max_score', return_value=10) as max_score, \
+                patch.object(LtiConsumerXBlock, 'set_user_module_score') as set_score:
+            response = self.xblock.result_service_handler(make_request('{}', 'PUT'))
+
+        self.assertEqual(response.status_code, 200)
+        max_score.assert_called_once()
+        self.assertEqual(set_score.call_args[0][2], 10)
+
+    def test_accept_grades_past_due_override_denies_a_past_due_grade(self):
+        """
+        The deadline setting is the caller branch's: an explicit override that stops
+        accepting late grades denies the callback even when the block still accepts them.
+        """
+        self.xblock.accept_grades_past_due = True
+        self.xblock.placement_overrides = {'accept_grades_past_due': False}
+        self.xblock.save()
+
+        with patch.object(LtiConsumerXBlock, 'is_past_due', return_value=True):
+            response = self.xblock.result_service_handler(make_request('', 'GET'))
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_accept_grades_past_due_registration_default_allows_a_past_due_grade(self):
+        """
+        The registration's own deadline default is used when the placement does not
+        override it, so the block's field cannot change grading for a reusable placement.
+        """
+        self.xblock.accept_grades_past_due = False
+        self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P1,
+            accept_grades_after_due_date=True,
+        )
+
+        with patch.object(LtiConsumerXBlock, 'is_past_due', return_value=True), \
+                patch('lti_consumer.lti_1p1.consumer.LtiConsumer1p1.verify_result_headers', Mock(return_value=True)), \
+                patch('lti_consumer.lti_xblock.parse_handler_suffix', return_value=FAKE_USER_ID), \
+                patch.object(LtiConsumerXBlock, '_result_service_get', return_value={}) as result_get:
+            response = self.xblock.result_service_handler(make_request('', 'GET'))
+
+        self.assertEqual(response.status_code, 200)
+        result_get.assert_called_once()
 
     @patch('lti_consumer.lti_1p1.consumer.LtiConsumer1p1.verify_result_headers', Mock(return_value=True))
     @patch('lti_consumer.lti_xblock.parse_handler_suffix')
@@ -1739,8 +2335,7 @@ class TestMaxScore(TestLtiConsumerXBlock):
         """
         Test `max_score` when has_score is True
         """
-        self.xblock.has_score = True
-        self.xblock.weight = 1.0
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, enable_grading=True, grade_weight=1.0)
 
         self.assertEqual(self.xblock.max_score(), 1.0)
 
@@ -1752,6 +2347,63 @@ class TestMaxScore(TestLtiConsumerXBlock):
         self.xblock.weight = 1.0
 
         self.assertIsNone(self.xblock.max_score())
+
+    def test_max_score_uses_the_registration_grading_settings(self):
+        """
+        A reusable placement's maximum is the registration's weight, not the block's field.
+        """
+        self.xblock.has_score = False
+        self.xblock.weight = 9.0
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, enable_grading=True, grade_weight=2.5)
+
+        self.assertEqual(self.xblock.max_score(), 2.5)
+
+    def test_max_score_uses_explicit_placement_overrides(self):
+        """
+        An explicit override decides by presence: turning grading off makes the component
+        ungraded even though the registration enables grading.
+        """
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, enable_grading=True, grade_weight=2.5)
+        self.xblock.placement_overrides = {'has_score': False}
+        self.xblock.save()
+
+        self.assertIsNone(self.xblock.max_score())
+
+    def test_max_score_is_ungraded_for_an_unbound_placement(self):
+        """
+        The gradebook reads max_score without a launch: an unbound placement must not raise,
+        and it has no authoritative grading settings, so it is reported ungraded rather
+        than falling back to the block's own fields.
+        """
+        self.xblock.has_score = True
+        self.xblock.weight = 0.5
+
+        self.assertIsNone(self.xblock.max_score())
+
+    def test_max_score_is_ungraded_for_an_unusable_registration(self):
+        """
+        A registration that cannot resolve does not break a gradebook read either; with no
+        authoritative settings the component is reported ungraded.
+        """
+        self.xblock.has_score = True
+        self.xblock.weight = 0.5
+        self.bind_placement(version=None)
+
+        self.assertIsNone(self.xblock.max_score())
+
+    def test_max_score_resolves_settings_without_reading_the_row_or_building_a_consumer(self):
+        """
+        A gradebook read is settings-only: it never looks up the service row and never
+        builds a consumer, so it cannot provision AGS or a 1.3 consumer.
+        """
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P3, enable_grading=True, grade_weight=4.0)
+
+        with patch.object(LtiConfiguration, 'get_lti_consumer', autospec=True) as get_lti_consumer, \
+                patch('lti_consumer.api.get_placement_configuration') as get_placement:
+            self.assertEqual(self.xblock.max_score(), 4.0)
+
+        get_lti_consumer.assert_not_called()
+        get_placement.assert_not_called()
 
 
 class TestSetScore(TestLtiConsumerXBlock):
@@ -1886,6 +2538,11 @@ class TestGetContext(TestLtiConsumerXBlock):
     Unit tests for LtiConsumerXBlock._get_context_for_template()
     """
 
+    def setUp(self):
+        super().setUp()
+        # Presentation reads the placement's selected registration and service row.
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1)
+
     @ddt.data('lti_1p1', 'lti_1p3')
     @patch('lti_consumer.api.get_lti_1p3_content_url')
     @patch('lti_consumer.lti_xblock.LtiConsumerXBlock.get_lti_1p3_launch_data')
@@ -1893,7 +2550,7 @@ class TestGetContext(TestLtiConsumerXBlock):
         """
         Test `_get_context_for_template` returns dict with correct keys
         """
-        self.xblock.lti_version = lti_version
+        self.bind_placement(version=lti_version)
         context_keys = (
             'launch_url', 'lti_1p3_launch_url', 'element_id', 'element_class', 'launch_target',
             'display_name', 'form_url', 'hide_launch', 'has_score', 'weight', 'module_score',
@@ -1935,44 +2592,44 @@ class TestGetContext(TestLtiConsumerXBlock):
 
         self.assertIn('<img src="example.com/image.jpeg">', context['comment'])
 
-    @ddt.data('external', 'database')
-    def test_context_correct_origin_1p1(self, config_type):
+    def test_context_correct_origin_1p1(self):
         """
-        Test that certain context keys relevant to 1.1 integrations that can be stored on different types of
-        config_stores are pulled from the appropriate config_store.
+        Test that the LTI 1.1 launch URL presented comes from the resolved consumer, not
+        from the block's own launch_url field.
         """
-        self.xblock.config_type = config_type
+        self.xblock.launch_url = 'www.block.example/never-read'
 
         lti_launch_url = 'www.example.org'
         mock_lti_consumer = Mock()
         type(mock_lti_consumer).lti_launch_url = PropertyMock(return_value=lti_launch_url)
-        self.xblock.get_lti_consumer = Mock(return_value=mock_lti_consumer)
 
-        context = self.xblock._get_context_for_template()  # pylint: disable=protected-access
+        with patch.object(LtiConfiguration, 'get_lti_consumer', autospec=True, return_value=mock_lti_consumer):
+            context = self.xblock._get_context_for_template()  # pylint: disable=protected-access
+
         self.assertEqual(context['launch_url'], lti_launch_url)
 
     @patch('lti_consumer.lti_xblock.LtiConsumerXBlock.get_lti_1p3_launch_data')
     @patch('lti_consumer.api.get_lti_1p3_content_url')
     def test_context_correct_origin_1p3(self, mock_get_lti_1p3_content_url, mock_get_lti_1p3_launch_data):
         """
-        Test that certain context keys relevant to 1.3 integrations that can be stored on different types of
-        config_stores are pulled from the appropriate config_store.
+        Test that the LTI 1.3 launch URL presented comes from the resolved consumer, not
+        from the block's own lti_1p3_launch_url field.
         """
-        self.xblock.lti_version = 'lti_1p3'
-        self.xblock.config_type = 'database'
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P3)
         self.xblock.lti_1p3_launch_url = 'www.example.com'
         mock_get_lti_1p3_content_url.return_value = 'lti_1p3_content_url'
 
         lti_1p3_launch_url = 'www.example.org'
         mock_lti_consumer = Mock()
         type(mock_lti_consumer).launch_url = PropertyMock(return_value=lti_1p3_launch_url)
-        self.xblock.get_lti_consumer = Mock(return_value=mock_lti_consumer)
 
         # Calling _get_lti_block_launch_handler raises an error because the mocked XBlock location attribute does not
         # act like a UsageKey, so mock out get_lti_1p3_launch_data to avoid accessing it.
         mock_get_lti_1p3_launch_data.return_value = None
 
-        context = self.xblock._get_context_for_template()  # pylint: disable=protected-access
+        with patch.object(LtiConfiguration, 'get_lti_consumer', autospec=True, return_value=mock_lti_consumer):
+            context = self.xblock._get_context_for_template()  # pylint: disable=protected-access
+
         self.assertEqual(context['lti_1p3_launch_url'], lti_1p3_launch_url)
 
     @ddt.idata(product([True, False], [True, False], [True, False], [True, False]))
@@ -2098,6 +2755,18 @@ class TestLtiConsumer1p3XBlock(TestCase):
         self.addCleanup(self.mock_database_config_enabled_patcher.stop)
         self.addCleanup(self.mock_external_multiple_launch_urls_enabled.stop)
 
+        # A launchable placement resolves its published branch through the compatibility layer.
+        load_block_patcher = patch('lti_consumer.plugin.compat.load_enough_xblock')
+        self.addCleanup(load_block_patcher.stop)
+        self._load_block_patch = load_block_patcher.start()
+        self._load_block_patch.return_value = self.xblock
+
+        # Runtime identity is an explicit, selected registration plus its service row.
+        self.placement, self.configuration = make_bound_placement(
+            self.xblock,
+            version=ReusableLtiConfiguration.LTI_1P3,
+        )
+
     @patch.object(LtiConsumerXBlock, 'get_parameter_processors')
     @patch('lti_consumer.lti_xblock.resolve_custom_parameter_template')
     def test_get_lti_1p3_custom_parameters(
@@ -2117,7 +2786,7 @@ class TestLtiConsumer1p3XBlock(TestCase):
             self.xblock.get_lti_1p3_custom_parameters(),
             {'test1': 'test', 'test2': '', 'test3': 'test'},
         )
-        get_parameter_processors_mock.assert_called_once_with()
+        get_parameter_processors_mock.assert_called_once_with(self.xblock.enable_processors)
         processor_mock.assert_called_once_with(self.xblock)
         mock_resolve_custom_parameter_template.assert_called_once_with(self.xblock, '${test}')
 
@@ -2142,7 +2811,7 @@ class TestLtiConsumer1p3XBlock(TestCase):
             self.xblock.get_lti_1p3_custom_parameters(),
             {'test1': 'test', 'test2': ''},
         )
-        get_parameter_processors_mock.assert_called_once_with()
+        get_parameter_processors_mock.assert_called_once_with(self.xblock.enable_processors)
         log_exception_mock.assert_called_once_with(
             'Error in XBlock LTI parameter processor "%s"', processor_mock,
         )
@@ -2230,7 +2899,65 @@ class TestLtiConsumer1p3XBlock(TestCase):
             launch_data,
             expected_launch_data
         )
-        self.xblock.get_lti_1p3_custom_parameters.assert_called_once_with()
+        # The same single resolution the launch data was built from decides the custom
+        # parameters and the processor switch.
+        self.xblock.get_lti_1p3_custom_parameters.assert_called_once()
+        resolved = self.xblock.get_lti_1p3_custom_parameters.call_args[0][0]
+        self.assertEqual(resolved.version, ReusableLtiConfiguration.LTI_1P3)
+
+    def test_get_lti_1p3_custom_parameters_uses_the_resolved_list_and_switch(self):
+        """
+        The 1.3 custom parameters are the caller branch's effective list and processor
+        switch: the block's own list and switch are not sources for a reusable placement.
+        """
+        self.xblock.custom_parameters = ['block=value']
+        self.xblock.enable_processors = False
+        self.xblock.placement_overrides = {'custom_parameters': ['registration=value'], 'enable_processors': True}
+        self.xblock.save()
+
+        with patch.object(LtiConsumerXBlock, 'get_parameter_processors', return_value=[]) as processors:
+            parameters = self.xblock.get_lti_1p3_custom_parameters(resolve(self.xblock))
+
+        self.assertEqual(parameters, {'registration': 'value'})
+        processors.assert_called_once_with(True)
+
+    def test_get_lti_1p3_custom_parameters_keeps_an_explicit_empty_list(self):
+        """
+        An explicit empty override list is the effective list, not a fallback to the block.
+        """
+        self.xblock.custom_parameters = ['block=value']
+        self.xblock.placement_overrides = {'custom_parameters': []}
+        self.xblock.save()
+
+        with patch.object(LtiConsumerXBlock, 'get_parameter_processors', return_value=[]):
+            parameters = self.xblock.get_lti_1p3_custom_parameters(resolve(self.xblock))
+
+        self.assertEqual(parameters, {})
+
+    def test_get_lti_1p3_launch_data_uses_the_resolved_custom_parameters(self):
+        """
+        A 1.3 launch sends the caller branch's custom parameters, not the block's list.
+        """
+        fake_user = Mock()
+        fake_user.opt_attrs = {
+            'edx-platform.user_id': 1,
+            'edx-platform.user_role': 'student',
+            'edx-platform.is_authenticated': True,
+            'edx-platform.username': 'fake_username',
+        }
+        self.xblock.runtime.service(self, 'user').get_current_user = Mock(return_value=fake_user)
+        self.xblock.get_context_title = Mock(return_value='context_title')
+        self.xblock.get_pii_sharing_enabled = Mock(return_value=False)
+        self.xblock.custom_parameters = ['block=value']
+        make_bound_placement(
+            self.xblock,
+            version=ReusableLtiConfiguration.LTI_1P3,
+            custom_parameters=['registration=value'],
+        )
+
+        launch_data = self.xblock.get_lti_1p3_launch_data()
+
+        self.assertEqual(launch_data.custom_parameters, {'registration': 'value'})
 
     @patch('lti_consumer.lti_xblock.compat.get_user_course_forum_role')
     def test_get_lti_1p3_launch_data_uses_forum_role(self, mock_get_user_course_forum_role):
@@ -2392,9 +3119,8 @@ class TestLtiConsumer1p3XBlock(TestCase):
     @patch('lti_consumer.plugin.compat.get_course_by_id')
     def test_studio_view_graceful_on_filter_error(self, mock_get_course_by_id):
         """
-        studio_view must not crash when get_external_config_from_filter
-        raises; it should degrade gracefully by showing the block's
-        raw lti_version.
+        studio_view must not crash when get_external_config_from_filter raises; it reports
+        no effective version instead of falling back to the block's raw lti_version.
         """
         mock_i18n_service = gettext.NullTranslations()
         mock_i18n_service.ugettext = mock_i18n_service.gettext
@@ -2421,12 +3147,11 @@ class TestLtiConsumer1p3XBlock(TestCase):
             # Must not raise.
             fragment = self.xblock.studio_view({})
 
-        # Even with a filter failure, fragment renders and falls back
-        # to the block's own lti_version as effective version.
-        self.assertEqual(
-            fragment.json_init_args['effectiveLtiVersion'],
-            'lti_1p1',
-        )
+        # Even with a filter failure the fragment renders. The block's own lti_version is
+        # no longer a source, so no effective version is reported and the raw stored
+        # value stays available for the editor.
+        self.assertIsNone(fragment.json_init_args['effectiveLtiVersion'])
+        self.assertEqual(fragment.json_init_args['rawLtiVersion'], 'lti_1p1')
 
     @patch('lti_consumer.lti_xblock.LtiConsumerXBlock.get_lti_1p3_launch_data')
     @patch('lti_consumer.api.get_lti_1p3_launch_info')
@@ -2560,29 +3285,32 @@ class TestLti1p3AccessTokenEndpoint(TestLtiConsumerXBlock):
         }
         self.xblock = make_xblock('lti_consumer', LtiConsumerXBlock, self.xblock_attributes)
 
-        patcher = patch(
+        # The token endpoint resolves the placement's published branch, so the published
+        # block is the one this test built; building the consumer also loads the block.
+        for target in (
+            'lti_consumer.plugin.compat.load_published_xblock',
             'lti_consumer.plugin.compat.load_enough_xblock',
-        )
-        self.addCleanup(patcher.stop)
-        self._load_block_patch = patcher.start()
-        self._load_block_patch.return_value = self.xblock
+        ):
+            patcher = patch(target)
+            self.addCleanup(patcher.stop)
+            patcher.start().return_value = self.xblock
 
-        # Runtime identity is an explicit, bound registration.
-        self.configuration = make_reusable_configuration(
+        # Runtime identity is an explicit, selected registration plus its service row.
+        self.placement, self.configuration = make_bound_placement(
+            self.xblock,
             lti_1p3_tool_public_key=self.public_key.decode(),
-        )
-        LtiConfiguration.objects.create(
-            location=self.xblock.scope_ids.usage_id,
-            version=LtiConfiguration.LTI_1P3,
-            config_store=LtiConfiguration.CONFIG_ON_XBLOCK,
-            reusable_configuration=self.configuration,
         )
 
     def test_access_token_endpoint_when_using_lti_1p1(self):
         """
         Test that the LTI 1.3 access token endpoint is unavailable when using 1.1.
+
+        The version is the selected registration's, and the published endpoint reports it:
+        a placement bound to an LTI 1.1 registration is refused even when the block field
+        still says 1.3.
         """
-        self.xblock.lti_version = 'lti_1p1'
+        make_bound_placement(self.xblock, version=ReusableLtiConfiguration.LTI_1P1)
+        self.xblock.lti_version = 'lti_1p3'
         self.xblock.save()
 
         request = make_request(json.dumps({}), 'POST')
@@ -2590,6 +3318,7 @@ class TestLti1p3AccessTokenEndpoint(TestLtiConsumerXBlock):
 
         response = self.xblock.lti_1p3_access_token(request)
         self.assertEqual(response.status_code, 404)
+        self.assertJSONEqual(response.content, {'error': 'invalid_lti_version'})
 
     def test_access_token_endpoint_no_post(self):
         """
@@ -2670,26 +3399,35 @@ class TestLti1p3AccessTokenEndpoint(TestLtiConsumerXBlock):
 
     def test_access_token_denies_an_incomplete_registration(self):
         """
-        A malformed stored keyset is denied by the endpoint without writing.
+        A malformed stored keyset is denied by the published endpoint without writing.
+
+        The endpoint cannot resolve a usable registration for the published branch, so it
+        raises Http404 and no runtime read repairs the stored row.
         """
         ReusableLtiConfiguration.objects.filter(pk=self.configuration.pk).update(
             lti_1p3_internal_public_jwk='not-json',
         )
 
         with patch.object(ReusableLtiConfiguration, 'save') as save_mock:
-            response = self.xblock.lti_1p3_access_token(make_jwt_request(create_jwt(self.key, {})))
+            with self.assertRaises(Http404):
+                self.xblock.lti_1p3_access_token(make_jwt_request(create_jwt(self.key, {})))
             save_mock.assert_not_called()
 
-        self.assertEqual(response.status_code, 404)
-        self.assertJSONEqual(response.content, {'error': 'lti_consumer_not_initialized'})
+        self.configuration.refresh_from_db()
+        self.assertEqual(self.configuration.lti_1p3_internal_public_jwk, 'not-json')
 
-    def test_access_token_propagates_an_unbound_denial(self):
+    def test_access_token_denies_an_unbound_placement(self):
         """
-        The wrapper does not swallow the endpoint's 404 for an unbound placement.
+        A placement with no selected registration denies tokens and writes nothing.
+
+        The published block itself selects nothing: the derived reference is not the
+        selection, so the endpoint raises Http404 without consulting it.
         """
         placement = LtiConfiguration.objects.get(location=self.xblock.scope_ids.usage_id)
         placement.reusable_configuration = None
         placement.save()
+        self.xblock.reusable_configuration_id = ''
+        self.xblock.save()
         registrations = ReusableLtiConfiguration.objects.count()
 
         with patch.object(ReusableLtiConfiguration, 'save') as save_mock:
@@ -2740,6 +3478,9 @@ class TestLti1p3AccessTokenEndpoint(TestLtiConsumerXBlock):
     def test_access_token_denies_an_inactive_registration(self):
         """
         An inactive registration refuses tokens even though its identity is complete.
+
+        The published endpoint owns this reply: it reports the inactive registration with
+        its own status and body instead of a generic denial.
         """
         self.configuration.is_active = False
         self.configuration.save()
@@ -2848,22 +3589,20 @@ class TestLti1p3AccessTokenJWK(TestBaseWithPatch):
         jwt_token = create_jwt(self.key, {})
         self.request = make_jwt_request(jwt_token)
 
-        patcher = patch(
+        # The token endpoint resolves the placement's published branch, so the published
+        # block is the one this test built; building the consumer also loads the block.
+        for target in (
+            'lti_consumer.plugin.compat.load_published_xblock',
             'lti_consumer.plugin.compat.load_enough_xblock',
-        )
-        self.addCleanup(patcher.stop)
-        self._load_block_patch = patcher.start()
-        self._load_block_patch.return_value = self.xblock
+        ):
+            patcher = patch(target)
+            self.addCleanup(patcher.stop)
+            patcher.start().return_value = self.xblock
 
-        # Runtime identity is an explicit, bound registration.
-        self.configuration = make_reusable_configuration(
+        # Runtime identity is an explicit, selected registration plus its service row.
+        self.placement, self.configuration = make_bound_placement(
+            self.xblock,
             lti_1p3_tool_keyset_url="http://tool.example/keyset",
-        )
-        LtiConfiguration.objects.create(
-            location=self.xblock.scope_ids.usage_id,
-            version=LtiConfiguration.LTI_1P3,
-            config_store=LtiConfiguration.CONFIG_ON_XBLOCK,
-            reusable_configuration=self.configuration,
         )
 
     def make_keyset(self, keys):

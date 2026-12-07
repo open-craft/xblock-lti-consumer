@@ -525,6 +525,36 @@ class ResolvePublishedPlacementTests(TestCase):
         self.assertEqual(resolved.settings['display_name'], 'Published default')
         load_published.assert_called_once_with(published_block.scope_ids.usage_id)
 
+    def test_an_inactive_registration_resolves_only_with_the_verification_opt_in(self):
+        """An inactive selection is denied by default and kept only for verification."""
+        registration = registration_1p3(is_active=False)
+        block = make_block(reusable_configuration_id=str(registration.passport_id))
+
+        with patch('lti_consumer.resolver.compat.load_published_xblock', return_value=block):
+            with self.assertRaises(UnresolvedRegistration) as raised:
+                resolve_published(block.scope_ids.usage_id)
+            self.assertIs(raised.exception.reason, ResolutionReason.INACTIVE)
+
+            resolved = resolve_published(block.scope_ids.usage_id, require_active=False)
+
+        self.assertEqual(resolved.configuration.passport_id, registration.passport_id)
+        self.assertEqual(resolved.version, ReusableLtiConfiguration.LTI_1P3)
+
+    def test_the_verification_opt_in_keeps_the_coverage_check(self):
+        """Skipping only the active gate keeps every other binding check intact."""
+        registration = registration_1p3(
+            context_type='course',
+            context_key=OTHER_COURSE_KEY,
+            is_active=False,
+        )
+        block = make_block(reusable_configuration_id=str(registration.passport_id))
+
+        with patch('lti_consumer.resolver.compat.load_published_xblock', return_value=block), \
+                self.assertRaises(UnresolvedRegistration) as raised:
+            resolve_published(block.scope_ids.usage_id, require_active=False)
+
+        self.assertIs(raised.exception.reason, ResolutionReason.INELIGIBLE)
+
     def test_j9_missing_published_block_is_typed_and_never_falls_back_to_the_draft(self):
         draft_block = make_block(reusable_configuration_id=str(registration_1p3().passport_id))
 

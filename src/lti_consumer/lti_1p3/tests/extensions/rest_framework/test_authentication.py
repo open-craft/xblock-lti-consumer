@@ -7,11 +7,14 @@ from unittest.mock import MagicMock, patch
 import ddt
 from Cryptodome.PublicKey import RSA
 from django.test.testcases import TestCase
+from opaque_keys.edx.keys import UsageKey
 from rest_framework import exceptions
 
 from lti_consumer.lti_1p3.consumer import LtiConsumer1p3
 from lti_consumer.lti_1p3.extensions.rest_framework.authentication import Lti1p3ApiAuthentication
+from lti_consumer.lti_xblock import LtiConsumerXBlock
 from lti_consumer.models import LtiConfiguration
+from lti_consumer.tests.test_utils import make_reusable_configuration, make_xblock
 
 # Variables required for testing and verification
 ISS = "http://test-platform.example/"
@@ -49,10 +52,29 @@ class TestLtiAuthentication(TestCase):
             tool_key=RSA_KEY,
         )
 
-        # Create LTI Configuration
+        # Create LTI Configuration bound to a published placement
+        self.location = UsageKey.from_string('block-v1:course+test+2020+type@problem+block@auth')
+        self.registration = make_reusable_configuration(
+            lti_1p3_launch_url='http://tool.example/launch',
+        )
         self.lti_configuration = LtiConfiguration.objects.create(
             version=LtiConfiguration.LTI_1P3,
+            location=self.location,
         )
+
+        # A service callback authenticates against the published branch only.
+        published_block = make_xblock('lti_consumer', LtiConsumerXBlock, {
+            'reusable_configuration_id': str(self.registration.passport_id),
+        })
+        published_block.scope_ids = published_block.scope_ids._replace(
+            usage_id=self.location, def_id=self.location,
+        )
+        self._published_patch = patch(
+            'lti_consumer.resolver.compat.load_published_xblock',
+            return_value=published_block,
+        )
+        self.addCleanup(self._published_patch.stop)
+        self._published_patch.start()
 
         # Patch call that retrieves config from modulestore
         # We're not testing the model here
@@ -140,4 +162,20 @@ class TestLtiAuthentication(TestCase):
         auth.authenticate(mock_request)
 
         # Check request
+        self.assertEqual(mock_request.lti_consumer, self.lti_consumer)
+        self.assertEqual(
+            mock_request.lti_resolved.configuration.passport_id,
+            self.registration.passport_id,
+        )
+
+    def test_an_issued_token_authenticates_after_registration_deactivation(self):
+        """
+        Existing bearer tokens stay verifiable; deactivation only stops new issuance.
+        """
+        self.registration.is_active = False
+        self.registration.save()
+        mock_request = self._make_request()
+
+        Lti1p3ApiAuthentication().authenticate(mock_request)
+
         self.assertEqual(mock_request.lti_consumer, self.lti_consumer)

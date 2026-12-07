@@ -178,7 +178,7 @@ class ResolvedPlacement:
     settings: dict
 
 
-def resolve(block):
+def resolve(block, *, require_active=True):
     """Resolve the placement the caller's block belongs to, on the caller's branch.
 
     Returns a ResolvedPlacement, or raises PlacementResolutionError: UnboundSelection when
@@ -186,8 +186,14 @@ def resolve(block):
     incomplete or ineligible registration, and UnsupportedVersion when the registration has
     no usable LTI version. Never reads or writes another branch, the placement row, the
     derived foreign key or the retained passport table.
+
+    require_active defaults to True: a deactivated registration is stale and cannot serve a
+    launch or issue a token. A verification-only caller (checking an already-issued token
+    or publishing a keyset for a message already sent) passes False to keep every other
+    check -- selection, existence, coverage, version, identity and completeness -- while
+    skipping only the active gate. It is never a fallback to a draft or another row.
     """
-    binding = _binding(block)
+    binding = _binding(block, require_active=require_active)
     if binding.external:
         return ResolvedPlacement(configuration=None, version=None, external=True, settings={})
     if binding.status is not BindingState.OK:
@@ -204,17 +210,22 @@ def resolve(block):
     )
 
 
-def resolve_published(usage_key):
+def resolve_published(usage_key, *, require_active=True):
     """Resolve the published branch of a placement; the only entry service callbacks may use.
 
     A placement-addressed callback resolves the published block and never the draft, so a
     draft selection or override cannot reach a callback. A block with no published version
     raises MissingPublishedBlock; there is no draft fallback.
+
+    require_active is the explicit verification opt-in: only a caller that verifies
+    already-issued material (an existing bearer token, a keyset for a message already
+    sent) passes False. Every other check still applies, and launch/token issuance must
+    keep the default True so a deactivated registration is denied.
     """
     block = compat.load_published_xblock(usage_key)
     if block is None:
         raise MissingPublishedBlock(usage_key)
-    return resolve(block)
+    return resolve(block, require_active=require_active)
 
 
 def binding_status(block):
@@ -228,8 +239,12 @@ def binding_status(block):
     return BindingStatus(binding.status, binding.reason)
 
 
-def _binding(block):
-    """Return the selection facts of one placement: read, look up, check active, check coverage."""
+def _binding(block, *, require_active=True):
+    """Return the selection facts of one placement: read, look up, check active, check coverage.
+
+    require_active=False is the verification-only opt-in: an inactive registration keeps
+    its selection facts and still has to pass the coverage check.
+    """
     if _is_external(block):
         return _Binding(configuration=None, status=BindingState.OK, reason=None, external=True)
 
@@ -244,7 +259,7 @@ def _binding(block):
     configuration = ReusableLtiConfiguration.objects.filter(passport_id=passport_id).first()
     if configuration is None:
         return _Binding(configuration=None, status=BindingState.STALE, reason=ResolutionReason.NONEXISTENT)
-    if not configuration.is_active:
+    if require_active and not configuration.is_active:
         return _Binding(configuration=configuration, status=BindingState.STALE, reason=ResolutionReason.INACTIVE)
     if not covers_course(configuration, getattr(usage_key, 'context_key', None)):
         return _Binding(

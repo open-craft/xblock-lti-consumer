@@ -10,7 +10,9 @@ from django.test import TestCase
 from opaque_keys.edx.keys import UsageKey
 from openedx_events.content_authoring.data import DuplicatedXBlockData, LibraryBlockData, XBlockData
 
+from lti_consumer.exceptions import ResolutionReason, UnresolvedRegistration
 from lti_consumer.models import Lti1p3Passport, LtiAgsLineItem, LtiAgsScore, LtiConfiguration, ReusableLtiConfiguration
+from lti_consumer.resolver import ResolvedPlacement
 from lti_consumer.signals.signals import (
     delete_child_lti_configurations,
     delete_lib_lti_configuration,
@@ -51,6 +53,27 @@ class PublishGradeOnScoreUpdateTest(TestCase):
         self._signals_compat_mock.load_block_as_user.return_value = self._block_mock
         self._signals_compat_mock.load_enough_xblock.return_value = self._block_mock
         self._block_mock.lti_1p3_passport_id = "e9feb139-4e4c-4fb1-96ee-e614f1e04356"
+        self._block_mock.is_past_due.return_value = False
+        self._block_mock.max_score.return_value = 1.0
+
+        # The publish path reads one published resolution; the resolver owns its checks.
+        self.resolved = ResolvedPlacement(
+            configuration=None,
+            version=LtiConfiguration.LTI_1P3,
+            external=False,
+            settings={
+                'has_score': True,
+                'weight': 1.0,
+                'accept_grades_past_due': True,
+            },
+        )
+        resolver_mock = patch(
+            'lti_consumer.signals.signals.resolve_published',
+            return_value=self.resolved,
+        )
+        self.addCleanup(resolver_mock.stop)
+        self._resolve_mock = resolver_mock.start()
+
         # Create configuration
         self.lti_config = LtiConfiguration.objects.create(
             location=self.location,
@@ -144,6 +167,144 @@ class PublishGradeOnScoreUpdateTest(TestCase):
         self._block_mock.set_user_module_score.assert_called_once()
         call_args = self._block_mock.set_user_module_score.call_args.args
         self.assertEqual(call_args[1], 0)
+
+    def test_grade_publish_uses_resolved_grading_not_raw_block_fields(self):
+        """
+        A reusable placement publishes with its resolved settings, not the raw block.
+
+        The raw block conflicts on purpose: it is ungraded with a weight of 7, while the
+        published resolution is graded with a weight of 2.
+        """
+        self._block_mock.has_score = False
+        self._block_mock.weight = 7
+        self._resolve_mock.return_value = ResolvedPlacement(
+            configuration=None,
+            version=LtiConfiguration.LTI_1P3,
+            external=False,
+            settings={
+                'has_score': True,
+                'weight': 2.0,
+                'accept_grades_past_due': True,
+            },
+        )
+        line_item = LtiAgsLineItem.objects.create(
+            lti_configuration=self.lti_config,
+            resource_id="test",
+            resource_link_id=self.location,
+            label="test label",
+            score_maximum=100
+        )
+
+        LtiAgsScore.objects.create(
+            line_item=line_item,
+            score_given=83,
+            score_maximum=100,
+            activity_progress=LtiAgsScore.COMPLETED,
+            grading_progress=LtiAgsScore.FULLY_GRADED,
+            user_id="test",
+            timestamp=datetime.now(),
+        )
+
+        self._block_mock.set_user_module_score.assert_called_once()
+        call_args = self._block_mock.set_user_module_score.call_args.args
+        self.assertEqual(call_args[1], 0.83)
+        self.assertEqual(call_args[2], 2.0)
+
+    def test_grade_publish_skipped_when_resolved_grading_is_disabled(self):
+        """
+        The resolved grading switch gates publication even when the raw block is graded.
+        """
+        self._block_mock.has_score = True
+        self._resolve_mock.return_value = ResolvedPlacement(
+            configuration=None,
+            version=LtiConfiguration.LTI_1P3,
+            external=False,
+            settings={
+                'has_score': False,
+                'weight': 1.0,
+                'accept_grades_past_due': True,
+            },
+        )
+        line_item = LtiAgsLineItem.objects.create(
+            lti_configuration=self.lti_config,
+            resource_id="test",
+            resource_link_id=self.location,
+            label="test label",
+            score_maximum=100
+        )
+
+        LtiAgsScore.objects.create(
+            line_item=line_item,
+            score_given=83,
+            score_maximum=100,
+            activity_progress=LtiAgsScore.COMPLETED,
+            grading_progress=LtiAgsScore.FULLY_GRADED,
+            user_id="test",
+            timestamp=datetime.now(),
+        )
+
+        self._block_mock.set_user_module_score.assert_not_called()
+
+    def test_external_placement_keeps_raw_block_grading_settings(self):
+        """
+        An external placement is the only mode that keeps the block's own grading fields.
+        """
+        self._block_mock.has_score = True
+        self._block_mock.weight = 5
+        self._block_mock.accept_grades_past_due = True
+        self._block_mock.max_score.return_value = 5.0
+        self._resolve_mock.return_value = ResolvedPlacement(
+            configuration=None,
+            version=None,
+            external=True,
+            settings={},
+        )
+        line_item = LtiAgsLineItem.objects.create(
+            lti_configuration=self.lti_config,
+            resource_id="test",
+            resource_link_id=self.location,
+            label="test label",
+            score_maximum=100
+        )
+
+        LtiAgsScore.objects.create(
+            line_item=line_item,
+            score_given=83,
+            score_maximum=100,
+            activity_progress=LtiAgsScore.COMPLETED,
+            grading_progress=LtiAgsScore.FULLY_GRADED,
+            user_id="test",
+            timestamp=datetime.now(),
+        )
+
+        self._block_mock.set_user_module_score.assert_called_once()
+        self.assertEqual(self._block_mock.set_user_module_score.call_args.args[2], 5.0)
+
+    def test_typed_binding_denial_skips_publish_without_raising(self):
+        """
+        A typed binding denial is a skipped publication, not a 500 from a score callback.
+        """
+        self._resolve_mock.side_effect = UnresolvedRegistration(ResolutionReason.INELIGIBLE)
+        line_item = LtiAgsLineItem.objects.create(
+            lti_configuration=self.lti_config,
+            resource_id="test",
+            resource_link_id=self.location,
+            label="test label",
+            score_maximum=100
+        )
+
+        LtiAgsScore.objects.create(
+            line_item=line_item,
+            score_given=83,
+            score_maximum=100,
+            activity_progress=LtiAgsScore.COMPLETED,
+            grading_progress=LtiAgsScore.FULLY_GRADED,
+            user_id="test",
+            timestamp=datetime.now(),
+        )
+
+        self._block_mock.set_user_module_score.assert_not_called()
+        self._signals_compat_mock.load_block_as_user.assert_not_called()
 
     def test_grade_publish_not_done_when_score_given_missing(self):
         """

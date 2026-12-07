@@ -55,7 +55,8 @@ class LtiAgsPermissions(LTIBasePermissions):
         checking the token scopes.
         """
         lti_configuration = request.lti_configuration
-        if lti_configuration.get_lti_advantage_ags_mode() == lti_configuration.LTI_ADVANTAGE_AGS_DISABLED:
+        if lti_configuration.get_lti_advantage_ags_mode(request.lti_resolved) == \
+                lti_configuration.LTI_ADVANTAGE_AGS_DISABLED:
             return False
         return super().has_permission(request, view)
 
@@ -102,7 +103,7 @@ class LtiNrpsContextMembershipsPermissions(LTIBasePermissions):
         Check that NRPS is enabled on the LTI configuration before
         checking the token scopes.
         """
-        if not request.lti_configuration.get_lti_advantage_nrps_enabled():
+        if not request.lti_configuration.get_lti_advantage_nrps_enabled(request.lti_resolved):
             return False
         return super().has_permission(request, view)
 

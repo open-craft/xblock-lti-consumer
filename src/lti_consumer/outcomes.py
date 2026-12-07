@@ -22,6 +22,10 @@ from .lti_1p1.oauth import verify_oauth_body_signature
 
 log = logging.getLogger(__name__)
 
+#: Sentinel for an argument the caller did not supply, so an explicit None (an ungraded
+#: placement) is never mistaken for "resolve the maximum yourself".
+_MAX_SCORE_NOT_GIVEN = object()
+
 
 def parse_grade_xml_body(body):
     """
@@ -94,8 +98,59 @@ class OutcomeService:
     https://www.imsglobal.org/specs/ltiomv1p0
     """
 
-    def __init__(self, xblock):
+    def __init__(self, xblock, lti_consumer=None, accept_grades_past_due=None, max_score=_MAX_SCORE_NOT_GIVEN):
+        """
+        Arguments:
+            xblock: the placement this request addresses.
+            lti_consumer: the LTI 1.1 consumer the caller already resolved for this
+                request. The handler resolves the branch once, before building, so it
+                passes the consumer it verified instead of letting the service resolve
+                and build a second one.
+            accept_grades_past_due: the caller branch's effective deadline setting. The
+                handler passes the resolved value, so an explicit override decides and a
+                falsy override is not replaced by the block's own field. Without it the
+                block's own field decides, as before.
+            max_score: the caller branch's already-resolved maximum. The handler resolved
+                the branch once, so it passes the value it computed instead of resolving
+                grading a second time. Without it the block resolves its own maximum.
+        """
         self.xblock = xblock
+        self._lti_consumer = lti_consumer
+        self._accept_grades_past_due = accept_grades_past_due
+        self._max_score = max_score
+
+    @property
+    def max_score(self):
+        """The maximum this grade is published against.
+
+        A caller that resolved the branch passes the value; a direct caller without one
+        resolves the block's own maximum, exactly as before.
+        """
+        if self._max_score is _MAX_SCORE_NOT_GIVEN:
+            return self.xblock.max_score()
+        return self._max_score
+
+    @property
+    def accept_grades_past_due(self):
+        """Whether a grade submitted after the due date is still accepted.
+
+        A caller that resolved the branch passes the effective setting; a direct caller
+        without one gets the block's own field.
+        """
+        if self._accept_grades_past_due is None:
+            return self.xblock.accept_grades_past_due
+        return self._accept_grades_past_due
+
+    @property
+    def lti_consumer(self):
+        """The LTI 1.1 consumer whose credentials verify this request.
+
+        A caller that resolved the branch passes it in; a direct caller without one gets a
+        consumer built from the block's own resolution, never a cached one.
+        """
+        if self._lti_consumer is None:
+            self._lti_consumer = self.xblock.get_lti_consumer()
+        return self._lti_consumer
 
     def handle_request(self, request):
         """
@@ -164,7 +219,7 @@ class OutcomeService:
         }
         request_body = request.body.decode('utf-8')
 
-        if not self.xblock.accept_grades_past_due and self.xblock.is_past_due():
+        if not self.accept_grades_past_due and self.xblock.is_past_due():
             failure_values['imsx_description'] = "Grade is past due"
             return response_xml_template.format(**failure_values)
 
@@ -178,7 +233,7 @@ class OutcomeService:
             return response_xml_template.format(**failure_values)
 
         # Verify OAuth signing.
-        secret = self.xblock.get_lti_consumer().oauth_secret
+        secret = self.lti_consumer.oauth_secret
         if settings.DEBUG:
             log.debug(
                 "[LTI]: verifying OAuth body signature for outcomes. service_url=%s request.url=%s",
@@ -203,7 +258,7 @@ class OutcomeService:
             return response_xml_template.format(**failure_values)
 
         if action == 'replaceResultRequest':
-            self.xblock.set_user_module_score(real_user, score, self.xblock.max_score())
+            self.xblock.set_user_module_score(real_user, score, self.max_score)
 
             values = {
                 'imsx_codeMajor': 'success',

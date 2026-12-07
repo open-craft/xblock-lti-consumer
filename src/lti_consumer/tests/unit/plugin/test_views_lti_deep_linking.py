@@ -9,11 +9,40 @@ from Cryptodome.PublicKey import RSA
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APITransactionTestCase
 
+from opaque_keys.edx.keys import UsageKey
+
 from lti_consumer.data import Lti1p3LaunchData
 from lti_consumer.lti_xblock import LtiConsumerXBlock
 from lti_consumer.models import LtiConfiguration, LtiDlContentItem
+from lti_consumer.resolver import resolve
 from lti_consumer.tests.test_utils import TestBaseWithPatch, make_reusable_configuration, make_xblock
 from lti_consumer.utils import cache_lti_1p3_launch_data
+
+
+def make_published_block(usage_id, **attributes):
+    """Build the published branch of a placement at the placement's own location.
+
+    Runtime reads resolve the published content, not the placement row, so the Deep
+    Linking fixtures author the selection as real XBlock field values at that key. Only
+    the modulestore branch boundary is stubbed here.
+    """
+    block = make_xblock('lti_consumer', LtiConsumerXBlock, attributes)
+    usage_key = UsageKey.from_string(str(usage_id))
+    block.scope_ids = block.scope_ids._replace(usage_id=usage_key, def_id=usage_key)
+    return block
+
+
+def serve_published(blocks):
+    """Patch the resolver's published-branch loader to serve the given blocks by key.
+
+    A key with no published block returns None, exactly as the platform adapter does, so
+    the resolver's MissingPublishedBlock denial stays reachable instead of mocked away.
+    """
+    published = {str(key): block for key, block in blocks.items()}
+    return patch(
+        'lti_consumer.resolver.compat.load_published_xblock',
+        side_effect=lambda usage_key: published.get(str(usage_key)),
+    )
 
 
 class LtiDeepLinkingTestCase(TestBaseWithPatch, APITransactionTestCase):
@@ -23,39 +52,36 @@ class LtiDeepLinkingTestCase(TestBaseWithPatch, APITransactionTestCase):
     def setUp(self):
         super().setUp()
 
-        # We define the XBlock first in order to create an LtiConfiguration instance, which is used to generate
-        # LTI 1.3 keys. Later, we set the necessary XBlock attributes.
+        # The placement row carries service history; the block selects the registration.
         self.xblock = make_xblock('lti_consumer', LtiConsumerXBlock, {})
 
-        # Create configuration and bind it; runtime readers only use stored material.
-        self.configuration = make_reusable_configuration()
+        # The registration owns identity and every Deep Linking setting.
+        self.configuration = make_reusable_configuration(
+            lti_1p3_launch_url='http://tool.example/launch',
+            lti_1p3_oidc_url='http://tool.example/oidc',
+            lti_advantage_deep_linking_enabled=True,
+            lti_advantage_deep_linking_launch_url='http://tool.example/deep_link_launch',
+        )
         self.lti_config = LtiConfiguration.objects.create(
             location=self.xblock.scope_ids.usage_id,
             version=LtiConfiguration.LTI_1P3,
             reusable_configuration=self.configuration,
         )
 
-        # Create custom LTI Block. The tool key is seeded before any identity read.
+        # Use the same key for the tool and the platform to keep signing simple.
         rsa_key = RSA.import_key(self.configuration.lti_1p3_internal_private_key)
         self.public_key = rsa_key.publickey().export_key()
         self.configuration.lti_1p3_tool_public_key = self.public_key.decode()
         self.configuration.save()
 
-        self.xblock_attributes = {
-            'lti_version': 'lti_1p3',
-            'lti_1p3_launch_url': 'http://tool.example/launch',
-            'lti_1p3_oidc_url': 'http://tool.example/oidc',
-            # Intentionally using the same key for tool key to
-            # allow using signing methods and make testing easier.
-            'lti_1p3_tool_public_key': self.public_key,
-
-            # xblock due date related attributes
-            'lti_advantage_deep_linking_enabled': True,
-            'lti_advantage_deep_linking_launch_url': 'http://tool.example/deep_link_launch',
-        }
-
-        for key, value in self.xblock_attributes.items():
-            setattr(self.xblock, key, value)
+        # The published branch authors the selection at the placement's own location.
+        self.published_block = make_published_block(
+            self.lti_config.location,
+            reusable_configuration_id=str(self.configuration.passport_id),
+        )
+        published_patcher = serve_published({self.lti_config.location: self.published_block})
+        self.addCleanup(published_patcher.stop)
+        published_patcher.start()
 
         # Patch internal methods to avoid calls to modulestore
         enough_mock = patch(
@@ -111,7 +137,7 @@ class LtiDeepLinkingResponseEndpointTestCase(LtiDeepLinkingTestCase):
         """
         if not content_items:
             content_items = []
-        consumer = self.lti_config.get_lti_consumer()
+        consumer = self.lti_config.get_lti_consumer(resolve(self.published_block))
 
         # Notice that we're using the same key for both the key and platform
         # to make use of the built-in encoding function in the
@@ -471,8 +497,8 @@ class LtiDeepLinkingContentEndpointTestCase(LtiDeepLinkingTestCase):
             content_type=LtiDlContentItem.IMAGE,
             attributes={}
         )
-        self.lti_config.reusable_configuration.is_active = False
-        self.lti_config.reusable_configuration.save()
+        self.configuration.is_active = False
+        self.configuration.save()
 
         resp = self.client.get(self.url)
 

@@ -25,8 +25,19 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.status import HTTP_200_OK, HTTP_400_BAD_REQUEST, HTTP_403_FORBIDDEN, HTTP_404_NOT_FOUND
 
-from lti_consumer.api import get_lti_pii_sharing_state_for_course, validate_lti_1p3_launch_data
-from lti_consumer.exceptions import ExternalConfigurationNotFound, LtiError, ReusableConfigurationUnavailable
+from lti_consumer.api import (
+    get_lti_pii_sharing_state_for_course,
+    resolve_published_placement,
+    validate_lti_1p3_launch_data,
+)
+from lti_consumer.exceptions import (
+    ExternalConfigurationNotFound,
+    LtiError,
+    MissingServiceRow,
+    PlacementResolutionError,
+    ResolutionReason,
+    ReusableConfigurationUnavailable,
+)
 from lti_consumer.filters import get_external_config_from_filter
 from lti_consumer.lti_1p3.consumer import LtiConsumer1p3, LtiProctoringConsumer
 from lti_consumer.lti_1p3.exceptions import (
@@ -72,6 +83,7 @@ from lti_consumer.models import (
     external_registration_identity,
 )
 from lti_consumer.plugin import compat
+from lti_consumer.resolver import resolve_published
 from lti_consumer.signals.signals import LTI_1P3_PROCTORING_ASSESSMENT_STARTED
 from lti_consumer.track import track_event
 from lti_consumer.utils import _, get_data_from_cache, get_lti_1p3_context_types_claim
@@ -216,19 +228,23 @@ def public_keyset_endpoint(
         version = None
         public_jwk = {}
         if usage_id:
-            lti_config = LtiConfiguration.objects.get(location=UsageKey.from_string(usage_id))
-            if lti_config.config_store == LtiConfiguration.CONFIG_EXTERNAL:
+            # A placement-addressed read resolves the published branch and nothing else.
+            # An inactive registration keeps publishing its keyset so messages already
+            # issued stay verifiable; new launches and new tokens are denied elsewhere.
+            resolved = resolve_published(UsageKey.from_string(usage_id), require_active=False)
+            if resolved.external:
                 # An external configuration keeps its own identity source.
+                lti_config = LtiConfiguration.objects.get(location=UsageKey.from_string(usage_id))
                 external_config = get_external_config_from_filter({}, lti_config.external_id)
                 if not external_config:
                     raise ExternalConfigurationNotFound("External LTI configuration not found")
                 version = external_config.get("version")
                 public_jwk = external_config.get("lti_1p3_public_jwk", {})
             else:
-                version = lti_config.get_effective_version()
-                if version == LtiConfiguration.LTI_1P3:
+                version = resolved.version
+                if version == ReusableLtiConfiguration.LTI_1P3:
                     # Published exactly as stored: a reader never generates signing material.
-                    public_jwk = lti_config.get_runtime_identity().public_jwk
+                    public_jwk = resolved.configuration.get_runtime_identity().public_jwk
         elif passport_id:
             configuration = ReusableLtiConfiguration.objects.get(passport_id=passport_id)
             version = configuration.version
@@ -257,6 +273,7 @@ def public_keyset_endpoint(
         ReusableLtiConfiguration.DoesNotExist,
         ExternalConfigurationNotFound,
         LtiError,
+        PlacementResolutionError,
     ) as exc:
         log.info(
             "Error while retrieving keyset for ID %s: %s",
@@ -314,14 +331,20 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
 
     config_id = launch_data.config_id
     try:
-        lti_config = LtiConfiguration.objects.get(
-            config_id=config_id
-        )
-    except (LtiConfiguration.DoesNotExist, ValidationError) as exc:
+        # A launch callback resolves the published branch only; the draft selection and
+        # overrides never reach it, and a runtime read never provisions the row.
+        lti_config, resolved = resolve_published_placement(config_id)
+    except MissingServiceRow as exc:
         log.error("Invalid config_id '%s' for LTI 1.3 Launch callback", config_id)
         raise Http404 from exc
+    except PlacementResolutionError as exc:
+        # An inactive registration refuses new launches while still publishing its
+        # keyset for messages already issued.
+        error_status = HTTP_403_FORBIDDEN if exc.reason is ResolutionReason.INACTIVE else HTTP_404_NOT_FOUND
+        log.warning("LTI launch denied: %s", exc)
+        return _render_launch_error(request, str(exc), error_status)
 
-    effective_version = lti_config.get_effective_version()
+    effective_version = lti_config.get_external_version() if resolved.external else resolved.version
     if effective_version is None:
         error_msg = f"The LTI version of the following configuration is unassigned: {lti_config}"
         log.error(error_msg)
@@ -332,25 +355,10 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
         log.error(error_msg)
         return _render_launch_error(request, error_msg, HTTP_404_NOT_FOUND)
 
-    # Identity, keys and binding come from the reusable configuration already bound to
-    # the placement; a launch never creates or attaches one. The retained passport table
-    # is never a fallback. An inactive registration refuses new launches while still
-    # publishing its keyset for messages already issued.
-    if lti_config.config_store != LtiConfiguration.CONFIG_EXTERNAL:
-        try:
-            registration = lti_config.bound_reusable_configuration()
-        except ReusableConfigurationUnavailable as exc:
-            log.error("LTI launch denied: %s", exc)
-            return _render_launch_error(request, str(exc), HTTP_404_NOT_FOUND)
-        if not registration.is_active:
-            error_msg = f"The following LTI configuration is inactive: {lti_config}"
-            log.warning(error_msg)
-            return _render_launch_error(request, error_msg, HTTP_403_FORBIDDEN)
-
     context = {}
 
     try:
-        lti_consumer = lti_config.get_lti_consumer()
+        lti_consumer = lti_config.get_lti_consumer(resolved)
 
         # Set sub and roles claims.
         user_id = launch_data.external_user_id if launch_data.external_user_id else launch_data.user_id
@@ -499,7 +507,7 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
 @csrf_exempt
 @xframe_options_sameorigin
 @require_http_methods(["POST"])
-def access_token_endpoint(
+def access_token_endpoint(  # pylint: disable=too-many-statements
     request,
     passport_id=None,
     usage_id=None,
@@ -536,16 +544,24 @@ def access_token_endpoint(
         lti_consumer = None
         registration = None
         if usage_id:
+            # A placement-addressed token read resolves the published branch only.
+            try:
+                resolved = resolve_published(UsageKey.from_string(usage_id))
+            except PlacementResolutionError as exc:
+                if exc.reason is ResolutionReason.INACTIVE:
+                    return JsonResponse({"error": "inactive_configuration"}, status=HTTP_403_FORBIDDEN)
+                raise Http404 from exc
             lti_config = LtiConfiguration.objects.get(location=UsageKey.from_string(usage_id))
-            version = lti_config.get_effective_version()
-            if lti_config.config_store == LtiConfiguration.CONFIG_EXTERNAL:
+            if resolved.external:
                 # External configurations keep supplying their own identity.
-                lti_consumer = lti_config.get_lti_consumer()
+                version = lti_config.get_external_version()
+                lti_consumer = lti_config.get_lti_consumer(resolved)
             else:
-                registration = lti_config.bound_reusable_configuration()
-                if registration.is_active and version == LtiConfiguration.LTI_1P3:
+                registration = resolved.configuration
+                version = resolved.version
+                if version == LtiConfiguration.LTI_1P3:
                     try:
-                        lti_consumer = lti_config.get_lti_consumer()
+                        lti_consumer = lti_config.get_lti_consumer(resolved)
                     except ReusableConfigurationUnavailable as exc:
                         log.info("Incomplete registration for %s: %s", usage_id, exc)
         elif passport_id:
@@ -576,6 +592,8 @@ def access_token_endpoint(
         LtiConfiguration.DoesNotExist,
         ReusableLtiConfiguration.DoesNotExist,
         ExternalConfigurationNotFound,
+        MissingServiceRow,
+        PlacementResolutionError,
         ReusableConfigurationUnavailable,
     ) as exc:
         log.info(
@@ -645,8 +663,8 @@ def deep_linking_response_endpoint(request, lti_config_id=None):
         # Retrieve LTI configuration
         lti_config = LtiConfiguration.objects.get(id=lti_config_id)
 
-        # Get LTI consumer
-        lti_consumer = lti_config.get_lti_consumer()
+        # Get the consumer for the published branch this service callback serves.
+        lti_consumer = lti_config.get_lti_consumer(resolve_published(lti_config.location))
 
         # Validate Deep Linking return message and return decoded message
         content_items = lti_consumer.check_and_decode_deep_linking_token(
@@ -704,8 +722,8 @@ def deep_linking_response_endpoint(request, lti_config_id=None):
         )
     # Bad JWT message, invalid token, unusable registration or any other message
     # validation issue
-    except (Lti1p3Exception, ReusableConfigurationUnavailable, PermissionDenied,
-            jwt.exceptions.DecodeError) as exc:
+    except (Lti1p3Exception, PlacementResolutionError, ReusableConfigurationUnavailable,
+            PermissionDenied, jwt.exceptions.DecodeError) as exc:
         log.warning(
             "Permission on LTI Config %r denied for user %r: %s",
             lti_config,
@@ -766,15 +784,16 @@ def deep_linking_content_endpoint(request, lti_config_id):
         log.info("There's no Deep linking content for LTI configuration %s.", lti_config)
         raise Http404
 
-    if lti_config.config_store != LtiConfiguration.CONFIG_EXTERNAL:
-        try:
-            registration = lti_config.bound_reusable_configuration()
-        except ReusableConfigurationUnavailable as exc:
-            log.warning("LTI configuration %r has no usable registration: %s", lti_config_id, exc)
-            return _render_launch_error(request, str(exc), HTTP_403_FORBIDDEN)
-        if not registration.is_active:
-            log.warning("LTI configuration %r is inactive and cannot launch content", lti_config_id)
-            return _render_launch_error(request, "This LTI tool configuration is inactive.", HTTP_403_FORBIDDEN)
+    try:
+        # Deep Linking content launches resolve the published branch only.
+        resolved = resolve_published(lti_config.location)
+    except PlacementResolutionError as exc:
+        log.warning("LTI configuration %r has no usable registration: %s", lti_config_id, exc)
+        return _render_launch_error(request, str(exc), HTTP_403_FORBIDDEN)
+
+    if not resolved.external and not resolved.configuration.is_active:
+        log.warning("LTI configuration %r is inactive and cannot launch content", lti_config_id)
+        return _render_launch_error(request, "This LTI tool configuration is inactive.", HTTP_403_FORBIDDEN)
 
     # Render LTI-DL contents. The launch links in the page resolve the registration,
     # so an unusable one is denied here instead of raising from the template.
@@ -1064,27 +1083,35 @@ def start_proctoring_assessment_endpoint(request):
     resource_link_id = decoded_jwt.get('https://purl.imsglobal.org/spec/lti/claim/resource_link', {}).get('id')
 
     try:
-        lti_config = LtiConfiguration.objects.get(
-            reusable_configuration__lti_1p3_client_id=iss,
-            location=resource_link_id
-        )
-    except LtiConfiguration.DoesNotExist:
+        lti_config = LtiConfiguration.objects.get(location=resource_link_id)
+    except (LtiConfiguration.DoesNotExist, ValidationError):
         log.error(
             "Invalid resource_link id '%s' for LTI 1.3 Proctoring Services start_proctoring_assessment_endpoint",
             resource_link_id,
         )
         return render(request, 'html/lti_proctoring_start_error.html', status=HTTP_404_NOT_FOUND)
 
-    registration = lti_config.reusable_configuration
-    if not registration.is_active:
+    try:
+        # A proctoring callback resolves the published branch and checks the issuer
+        # against that branch's registration, never against the derived foreign key.
+        resolved = resolve_published(lti_config.location)
+    except PlacementResolutionError as exc:
         log.info(
-            "Proctoring launch denied for inactive LTIConfiguration with config_id %s",
+            "Proctoring launch denied for LTIConfiguration with config_id %s: %s",
             lti_config.config_id,
+            exc,
         )
-        return render(request, 'html/lti_proctoring_start_error.html', status=HTTP_403_FORBIDDEN)
+        return render(request, 'html/lti_proctoring_start_error.html', status=HTTP_404_NOT_FOUND)
+
+    if resolved.external or resolved.configuration.lti_1p3_client_id != iss:
+        log.error(
+            "Invalid resource_link id '%s' for LTI 1.3 Proctoring Services start_proctoring_assessment_endpoint",
+            resource_link_id,
+        )
+        return render(request, 'html/lti_proctoring_start_error.html', status=HTTP_404_NOT_FOUND)
 
     try:
-        lti_consumer = lti_config.get_lti_consumer()
+        lti_consumer = lti_config.get_lti_consumer(resolved)
     except ReusableConfigurationUnavailable as exc:
         log.info(
             "Proctoring launch denied for LTIConfiguration with config_id %s: %s",

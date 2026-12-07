@@ -9,8 +9,10 @@ from django.dispatch import Signal, receiver
 from openedx_events.content_authoring.data import DuplicatedXBlockData, LibraryBlockData, XBlockData
 from openedx_events.content_authoring.signals import LIBRARY_BLOCK_DELETED, XBLOCK_DELETED, XBLOCK_DUPLICATED
 
+from lti_consumer.exceptions import PlacementResolutionError
 from lti_consumer.models import LtiAgsScore, LtiConfiguration
 from lti_consumer.plugin import compat
+from lti_consumer.resolver import resolve_published
 from lti_consumer.utils import model_to_dict
 
 log = logging.getLogger(__name__)
@@ -65,20 +67,48 @@ def publish_grade_on_score_update(sender, instance, **kwargs):  # pylint: disabl
         )
         return
 
+    # Grading settings come from the placement's published resolution: a reusable
+    # placement takes its grading switch, weight and past-due policy from the selected
+    # registration with explicit overrides applied, while an external placement keeps the
+    # block's own fields. A typed binding denial means this placement cannot publish a
+    # grade, so it is skipped rather than raised as a 500 from an accepted score callback.
     try:
-        # Load block using LMS APIs and check if the block is graded and still accept grades.
+        resolved = resolve_published(line_item.resource_link_id, require_active=False)
+    except (PlacementResolutionError, ImportError) as exc:
+        # A typed denial, or a runtime with no platform modulestore to read the published
+        # branch from, cannot verify this placement: skip instead of raising from a score
+        # save. There is never a raw-field fallback.
+        log.info(
+            "LTI AGS grade publish skipped: score=%r resource_link_id=%s: %s.",
+            instance,
+            line_item.resource_link_id,
+            exc,
+        )
+        return
+
+    try:
+        # The user-bound block is still needed to apply the grade and evaluate deadlines.
         block = compat.load_block_as_user(line_item.resource_link_id)
-        if not block.has_score:
+        if resolved.external:
+            has_score = block.has_score
+            accept_grades_past_due = block.accept_grades_past_due
+            max_score = block.max_score()
+        else:
+            has_score = resolved.settings['has_score']
+            accept_grades_past_due = resolved.settings['accept_grades_past_due']
+            max_score = resolved.settings['weight']
+
+        if not has_score:
             log.info(
                 "LTI AGS grade publish skipped: score=%r resource_link_id=%s has_score=%s.",
                 instance,
                 line_item.resource_link_id,
-                block.has_score,
+                has_score,
             )
         else:
             # Only evaluated when the block is graded, and reused by the log below.
             is_past_due = block.is_past_due()
-            if not is_past_due or block.accept_grades_past_due:
+            if not is_past_due or accept_grades_past_due:
                 # Map external ID to platform user
                 user = compat.get_user_from_external_user_id(instance.user_id)
 
@@ -96,16 +126,16 @@ def publish_grade_on_score_update(sender, instance, **kwargs):  # pylint: disabl
                     user,
                     score,
                 )
-                block.set_user_module_score(user, score, block.max_score(), instance.comment)
+                block.set_user_module_score(user, score, max_score, instance.comment)
             else:
                 log.info(
                     "LTI AGS grade publish skipped: score=%r resource_link_id=%s has_score=%s "
                     "is_past_due=%s accept_grades_past_due=%s.",
                     instance,
                     line_item.resource_link_id,
-                    block.has_score,
+                    has_score,
                     is_past_due,
-                    block.accept_grades_past_due,
+                    accept_grades_past_due,
                 )
 
     # This is a catch all exception to catch and log any issues related to loading the block

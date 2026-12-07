@@ -8,6 +8,7 @@ import ddt
 from Cryptodome.PublicKey import RSA
 from django.contrib.auth import get_user_model
 from edx_django_utils.cache import TieredCache, get_cache_key
+from opaque_keys.edx.keys import UsageKey
 
 from lti_consumer.data import Lti1p3LaunchData, Lti1p3ProctoringLaunchData
 from lti_consumer.lti_1p3.exceptions import (
@@ -18,9 +19,23 @@ from lti_consumer.lti_1p3.exceptions import (
     NoSuitableKeys,
 )
 from lti_consumer.lti_1p3.key_handlers import PlatformKeyHandler
+from lti_consumer.lti_xblock import LtiConsumerXBlock
 from lti_consumer.models import LtiConfiguration
-from lti_consumer.tests.test_utils import TestBaseWithPatch, make_reusable_configuration
+from lti_consumer.tests.test_utils import TestBaseWithPatch, make_reusable_configuration, make_xblock
 from lti_consumer.utils import get_data_from_cache
+
+
+def make_published_block(usage_id, **attributes):
+    """Build the published branch of one placement, keyed to the placement's location.
+
+    A proctoring callback resolves the published branch, not the placement row, so each
+    fixture is a block at the placement's own key whose selection names the registration
+    under test. Only the modulestore branch boundary is stubbed.
+    """
+    block = make_xblock('lti_consumer', LtiConsumerXBlock, attributes)
+    usage_key = UsageKey.from_string(str(usage_id))
+    block.scope_ids = block.scope_ids._replace(usage_id=usage_key, def_id=usage_key)
+    return block
 
 
 @ddt.ddt
@@ -37,7 +52,9 @@ class TestLti1p3ProctoringStartProctoringAssessmentEndpoint(TestBaseWithPatch):
 
         self.resource_link_id = "block-v1:course+test+2020+type@problem+block@test"
         # Set up an LtiConfiguration instance for the integration.
-        self.configuration = make_reusable_configuration()
+        self.configuration = make_reusable_configuration(
+            lti_1p3_launch_url='http://tool.example/launch',
+        )
         self.lti_config = LtiConfiguration.objects.create(
             location=self.resource_link_id,
             version=LtiConfiguration.LTI_1P3,
@@ -45,6 +62,18 @@ class TestLti1p3ProctoringStartProctoringAssessmentEndpoint(TestBaseWithPatch):
             config_store=LtiConfiguration.CONFIG_ON_DB,
             reusable_configuration=self.configuration,
         )
+
+        # The callback resolves the published branch; serve the placement's block there.
+        self.published_block = make_published_block(
+            self.resource_link_id,
+            reusable_configuration_id=str(self.configuration.passport_id),
+        )
+        published_patcher = patch(
+            'lti_consumer.resolver.compat.load_published_xblock',
+            return_value=self.published_block,
+        )
+        self.addCleanup(published_patcher.stop)
+        self.published_loader = published_patcher.start()
 
         # Set up cached data necessary for this endpoint: launch_data and session_data.
         self._setup_cached_data()
@@ -107,10 +136,10 @@ class TestLti1p3ProctoringStartProctoringAssessmentEndpoint(TestBaseWithPatch):
             * kwargs: Keyword arguments representing key, value pairs to include in the JWT token. This allows callers
                 to override default claims in the JWT token.
         """
-        lti_consumer = self.lti_config.get_lti_consumer()
-
+        # The issuer is the registration's own client ID: the callback compares it with the
+        # published branch's resolved registration, never with the placement row.
         token = {
-            "iss": lti_consumer.client_id,
+            "iss": self.configuration.lti_1p3_client_id,
             "https://purl.imsglobal.org/spec/lti/claim/message_type": "LtiStartAssessment",
             "https://purl.imsglobal.org/spec/lti/claim/version": "1.3.0",
             "https://purl.imsglobal.org/spec/lti-ap/claim/session_data": "session_data",
@@ -153,8 +182,8 @@ class TestLti1p3ProctoringStartProctoringAssessmentEndpoint(TestBaseWithPatch):
 
     def test_lti_configuration_does_not_exist(self):
         """
-        Tests that a call to the start_assessment_endpoint with an "iss" Tool JWT token claim that does not correspond
-        to an LtiConfiguration instance results in a 404 response.
+        Tests that a call to the start_assessment_endpoint with an "iss" Tool JWT token claim that does not match the
+        published registration's client ID results in a 404 response.
         """
         tool_jwt_token_overrides = {"iss": "iss"}
         tool_jwt_token = self.create_tool_jwt_token(**tool_jwt_token_overrides)
@@ -168,7 +197,13 @@ class TestLti1p3ProctoringStartProctoringAssessmentEndpoint(TestBaseWithPatch):
         self.assertEqual(response.status_code, 404)
 
     def test_inactive_configuration_is_denied(self):
-        """Tests that an inactive registration refuses the proctoring launch."""
+        """
+        Tests that an inactive registration refuses the proctoring launch.
+
+        An inactive registration is now an unresolved-selection denial, so the callback
+        answers 404 like every other placement-resolution failure. The request is still
+        refused before any cache, signal or assessment work happens.
+        """
         self.lti_config.reusable_configuration.is_active = False
         self.lti_config.reusable_configuration.save()
 
@@ -178,7 +213,19 @@ class TestLti1p3ProctoringStartProctoringAssessmentEndpoint(TestBaseWithPatch):
                 "JWT": self.create_tool_jwt_token()
             },
         )
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 404)
+
+    def test_missing_published_block_is_denied(self):
+        """A placement with no published branch is denied instead of falling back to the draft or the row."""
+        self.published_loader.return_value = None
+
+        response = self.client.post(
+            self.url,
+            {
+                "JWT": self.create_tool_jwt_token()
+            },
+        )
+        self.assertEqual(response.status_code, 404)
 
     def test_not_proctoring_consumer(self):
         """

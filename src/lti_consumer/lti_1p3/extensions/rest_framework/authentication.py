@@ -9,6 +9,7 @@ from rest_framework import authentication
 from rest_framework import exceptions
 
 from lti_consumer.models import LtiConfiguration
+from lti_consumer.resolver import resolve_published
 
 
 class Lti1p3ApiAuthentication(authentication.BaseAuthentication):
@@ -52,7 +53,11 @@ class Lti1p3ApiAuthentication(authentication.BaseAuthentication):
         # Retrieve LTI configuration or fail if it doesn't exist
         try:
             lti_configuration = LtiConfiguration.objects.get(pk=lti_config_id)
-            lti_consumer = lti_configuration.get_lti_consumer()
+            # A service callback authenticates against the published branch only. An
+            # already-issued token stays verifiable after deactivation; only new launches
+            # and new access tokens require an active registration.
+            resolved = resolve_published(lti_configuration.location, require_active=False)
+            lti_consumer = lti_configuration.get_lti_consumer(resolved)
         except Exception as err:
             msg = _('LTI configuration not found.')
             raise exceptions.AuthenticationFailed(msg) from err
@@ -73,6 +78,7 @@ class Lti1p3ApiAuthentication(authentication.BaseAuthentication):
         # the views and permissions classes can make use of the
         # current LTI context to retrieve settings and decode the token passed.
         request.lti_configuration = lti_configuration
+        request.lti_resolved = resolved
         request.lti_consumer = lti_consumer
 
         # This isn't tied to any authentication backend on Django (it's just

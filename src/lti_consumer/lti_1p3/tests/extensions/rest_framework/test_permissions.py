@@ -9,12 +9,15 @@ from Cryptodome.PublicKey import RSA
 from django.test.testcases import TestCase
 
 from lti_consumer.lti_1p3.consumer import LtiConsumer1p3
+from lti_consumer.lti_xblock import LtiConsumerXBlock
 from lti_consumer.models import LtiConfiguration
 from lti_consumer.lti_1p3.extensions.rest_framework.permissions import (
     LtiAgsPermissions,
     LtiNrpsContextMembershipsPermissions,
     LtiProctoringAcsPermissions,
 )
+from lti_consumer.resolver import resolve
+from lti_consumer.tests.test_utils import make_reusable_configuration, make_xblock
 
 
 # Variables required for testing and verification
@@ -58,9 +61,19 @@ class TestLtiAuthentication(TestCase):
             version=LtiConfiguration.LTI_1P3,
         )
 
-        # Create mock request
+        # Create mock request. Service permissions read the placement's published
+        # resolution, so give them a real registration instead of MagicMock settings.
+        self.registration = make_reusable_configuration(
+            lti_1p3_launch_url='http://tool.example/launch',
+            lti_advantage_enable_nrps=True,
+        )
+        self.resolved = resolve(make_xblock('lti_consumer', LtiConsumerXBlock, {
+            'reusable_configuration_id': str(self.registration.passport_id),
+        }))
         self.mock_request = MagicMock()
         self.mock_request.lti_consumer = self.lti_consumer
+        self.mock_request.lti_configuration = self.lti_configuration
+        self.mock_request.lti_resolved = self.resolved
 
     def _make_token(self, scopes):
         """
@@ -250,6 +263,30 @@ class TestLtiAuthentication(TestCase):
         self.assertEqual(
             perm_class.has_permission(self.mock_request, mock_view),
             is_allowed,
+        )
+
+    def test_ags_disabled_denies_an_otherwise_valid_scope(self):
+        """A registration disabling Assignment and Grade Services denies the request."""
+        self.resolved.configuration.lti_advantage_ags_mode = LtiConfiguration.LTI_ADVANTAGE_AGS_DISABLED
+        self.resolved.configuration.save()
+        token = self._make_token(["https://purl.imsglobal.org/spec/lti-ags/scope/lineitem"])
+        self.mock_request.headers = {"Authorization": f"Bearer {token}"}
+        mock_view = MagicMock()
+        mock_view.action = 'list'
+
+        self.assertFalse(LtiAgsPermissions().has_permission(self.mock_request, mock_view))
+
+    def test_nrps_disabled_denies_an_otherwise_valid_scope(self):
+        """A registration disabling Names and Role Provisioning denies the request."""
+        self.resolved.configuration.lti_advantage_enable_nrps = False
+        self.resolved.configuration.save()
+        token = self._make_token(["https://purl.imsglobal.org/spec/lti-nrps/scope/contextmembership.readonly"])
+        self.mock_request.headers = {"Authorization": f"Bearer {token}"}
+        mock_view = MagicMock()
+        mock_view.action = 'list'
+
+        self.assertFalse(
+            LtiNrpsContextMembershipsPermissions().has_permission(self.mock_request, mock_view)
         )
 
     @ddt.data(
