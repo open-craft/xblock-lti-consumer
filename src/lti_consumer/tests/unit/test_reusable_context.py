@@ -18,10 +18,11 @@ from opaque_keys.edx.keys import CourseKey
 
 from lti_consumer.exceptions import ReusableConfigurationError
 from lti_consumer.models import ReusableLtiConfiguration
-from lti_consumer.reusable_context import CreationContext, CreationContextPolicy
+from lti_consumer.reusable_context import CreationContext, CreationContextPolicy, covers_course
 
 COURSE_KEY = 'course-v1:Org+Course+Run'
 OTHER_KEY = 'course-v1:Other+Course+Run'
+OTHER_RUN_KEY = 'course-v1:Org+Course+OtherRun'
 CCX_KEY = 'ccx-v1:Org+Course+Run+ccx@1'
 REGISTRY_PATCH = 'lti_consumer.plugin.compat.get_active_organizations'
 COURSE_ACCESS_PATCH = 'lti_consumer.plugin.compat.get_studio_accessible_course_keys'
@@ -559,3 +560,75 @@ class IneligibleActorVisibilityTests(NoPlatformFactsMixin, GlobalStaffPatchMixin
                 with self.subTest(actor=label, course_key=course_key), self.no_platform_facts():
                     queryset = CreationContextPolicy(user).visible_configurations(course_key=course_key)
                     self.assertEqual(queryset.count(), 0)
+
+
+class DestinationCoverageTests(SimpleTestCase):
+    """Destination coverage is an actor-independent property of the stored Creation Context.
+
+    The predicate is the one rule the import path, the paste preflight, the picker and the
+    placement resolver share, so it takes no actor and reads no platform fact.
+    """
+
+    def configuration(self, context_type='site', context_key=''):
+        """Return an unsaved row carrying only the stored Creation Context fields."""
+        return ReusableLtiConfiguration(context_type=context_type, context_key=context_key)
+
+    def test_site_context_covers_every_destination_course(self):
+        site = self.configuration('site', '')
+        for destination in (COURSE_KEY, OTHER_KEY, 'course-v1:Third+Course+Run'):
+            with self.subTest(destination=destination):
+                self.assertTrue(covers_course(site, CourseKey.from_string(destination)))
+
+    def test_course_context_covers_only_that_course(self):
+        course = self.configuration('course', COURSE_KEY)
+        self.assertTrue(covers_course(course, CourseKey.from_string(COURSE_KEY)))
+        self.assertTrue(covers_course(course, COURSE_KEY), 'a stored string key is accepted too')
+        for destination in (OTHER_RUN_KEY, OTHER_KEY):
+            with self.subTest(destination=destination):
+                self.assertFalse(covers_course(course, CourseKey.from_string(destination)))
+
+    def test_course_context_compares_course_identity_not_branch(self):
+        course = self.configuration('course', COURSE_KEY)
+        for branch in ('draft', 'published'):
+            with self.subTest(branch=branch):
+                self.assertTrue(covers_course(course, CourseKey.from_string(COURSE_KEY).for_branch(branch)))
+
+    def test_organization_context_covers_courses_of_that_organization_only(self):
+        organization_context = self.configuration('organization', 'org')
+        self.assertTrue(covers_course(organization_context, CourseKey.from_string(COURSE_KEY)))
+        self.assertTrue(covers_course(organization_context, CourseKey.from_string(OTHER_RUN_KEY)))
+        self.assertTrue(
+            covers_course(organization_context, CourseKey.from_string('course-v1:ORG+Any+Run')),
+            'the organization short name is stored lowercased and compared case-insensitively',
+        )
+        self.assertFalse(covers_course(organization_context, CourseKey.from_string(OTHER_KEY)))
+
+    def test_unassigned_unknown_or_malformed_contexts_cover_nothing(self):
+        destination = CourseKey.from_string(COURSE_KEY)
+        cases = (
+            ('unassigned', self.configuration(None, OTHER_KEY)),
+            ('blank context', self.configuration('', '')),
+            ('unknown context type', self.configuration('library', COURSE_KEY)),
+            ('organization without a key', self.configuration('organization', '')),
+            ('unusable course key', self.configuration('course', 'not-a-course')),
+        )
+        for label, configuration in cases:
+            with self.subTest(context=label):
+                self.assertFalse(covers_course(configuration, destination))
+
+    def test_malformed_destination_is_not_covered(self):
+        site = self.configuration('site', '')
+        for destination in ('not-a-course', 'library-v1:Org+Library', None):
+            with self.subTest(destination=destination):
+                self.assertFalse(covers_course(site, destination))
+
+    def test_coverage_reads_no_actor_and_no_platform_fact(self):
+        shared_rule_reads = patch(
+            'lti_consumer.plugin.compat.get_active_organizations',
+            side_effect=AssertionError('coverage must not read the organization registry'),
+        )
+        with shared_rule_reads as registry:
+            self.assertTrue(covers_course(self.configuration('site', ''), COURSE_KEY))
+            self.assertTrue(covers_course(self.configuration('course', COURSE_KEY), COURSE_KEY))
+            self.assertTrue(covers_course(self.configuration('organization', 'org'), COURSE_KEY))
+        registry.assert_not_called()

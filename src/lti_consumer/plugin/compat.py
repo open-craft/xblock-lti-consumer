@@ -117,6 +117,19 @@ def load_enough_xblock(location: UsageKey):  # pragma: nocover
         return xblock_api.load_block(location, None)
 
 
+def load_published_xblock(location):  # pragma: nocover
+    """Load the published branch of a course block, or nothing when it has no published version."""
+    # pylint: disable=import-error,import-outside-toplevel
+    from xmodule.modulestore import ModuleStoreEnum
+    from xmodule.modulestore.django import modulestore
+    from xmodule.modulestore.exceptions import ItemNotFoundError
+
+    try:
+        return modulestore().get_item(location.for_branch(ModuleStoreEnum.BranchName.published))
+    except ItemNotFoundError:
+        return None
+
+
 def save_xblock(block):  # pragma: nocover
     """
     Save xblock in modulestore or contentstore.

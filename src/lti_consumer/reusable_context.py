@@ -36,6 +36,49 @@ class CreationContext:
     key: str = ''
 
 
+def covers_course(configuration, course_key):
+    """Return whether a configuration's Creation Context covers a destination course.
+
+    This is the one destination-coverage rule shared by the placement resolver, the
+    import path, the Studio paste preflight and the picker: site covers every course,
+    a course context covers that course, and an organization context covers the courses
+    of its organization. It is actor-independent on purpose -- coverage is a property of
+    the stored Creation Context and the destination, not of who is asking -- so it takes
+    no policy instance, reads no platform fact and raises nothing: an unassigned,
+    unknown or malformed context, and a destination that is not a course, cover nothing.
+    """
+    if course_key is None or getattr(configuration, 'context_type', None) is None:
+        return False
+    try:
+        destination = _canonical_course_key(course_key)
+    except ReusableConfigurationError:
+        return False
+    if configuration.context_type == 'site':
+        return True
+    if configuration.context_type == 'organization':
+        return bool(configuration.context_key) and configuration.context_key == destination.org.lower()
+    if configuration.context_type == 'course':
+        try:
+            context_key = _canonical_course_key(configuration.context_key)
+        except ReusableConfigurationError:
+            return False
+        return context_key == destination
+    return False
+
+
+def _canonical_course_key(value, field='context.key'):
+    """Return a canonical CourseLocator for a course key, or raise an addressed error."""
+    try:
+        course_key = value if isinstance(value, CourseKey) else CourseKey.from_string(value)
+    except (InvalidKeyError, TypeError, ValueError):
+        _invalid(_('Invalid course key.'), field)
+    if not isinstance(course_key, CourseLocator):
+        _invalid(_('A course key is required.'), field)
+    if not all((course_key.org, course_key.course, course_key.run)):
+        _invalid(_('A full course key is required.'), field)
+    return course_key.for_branch(None).version_agnostic()
+
+
 def _invalid(message, field):
     """Raise an invalid-category error addressed to one member."""
     raise ReusableConfigurationError('invalid', message, field=field)
@@ -182,15 +225,7 @@ class CreationContextPolicy:
     @staticmethod
     def _normalize_course_key(value, field='context.key'):
         """Return a canonical CourseLocator, or raise an addressed error."""
-        try:
-            course_key = value if isinstance(value, CourseKey) else CourseKey.from_string(value)
-        except (InvalidKeyError, TypeError, ValueError):
-            _invalid(_('Invalid course key.'), field)
-        if not isinstance(course_key, CourseLocator):
-            _invalid(_('A course key is required.'), field)
-        if not all((course_key.org, course_key.course, course_key.run)):
-            _invalid(_('A full course key is required.'), field)
-        return course_key.for_branch(None).version_agnostic()
+        return _canonical_course_key(value, field)
 
     @staticmethod
     def _normalize_organization_key(raw_key):
