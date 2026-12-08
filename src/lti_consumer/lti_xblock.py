@@ -1928,8 +1928,8 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
     def _get_grading_settings(self, resolved=None):
         """Return the (has_score, weight) this block serves, or (None, None) when it has none.
 
-        Read-only and cheap by design: it resolves settings and nothing else, so a gradebook
-        read never looks up the service row, builds a consumer or provisions AGS. An
+        It resolves settings only, so a gradebook read never looks up the service row,
+        builds a consumer or provisions AGS. An
         explicit override decides on presence, not truthiness, so a placement that turns
         grading off or sets a zero weight is graded exactly that way. An unusable reusable
         placement has no authoritative grading settings and is reported ungraded instead of

@@ -1059,7 +1059,7 @@ class LtiConfiguration(models.Model):
         the published branch for learners and service callbacks, the draft branch for
         Studio preview. No stored selection, retained passport row, derived foreign key or
         block field is consulted, so a placement with no usable selection, registration or
-        version cannot be served and there is no fallback.
+        version cannot be served.
         """
         if resolved.external:
             return self._get_external_consumer()

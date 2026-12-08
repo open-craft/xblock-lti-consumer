@@ -1,11 +1,10 @@
 """Resolve one placement's effective settings from the registration it selects.
 
-One read-only module. Callers hand in the block from the branch they are serving -- the
-published branch for learners and service callbacks, the draft branch for Studio preview
--- and receive the registration-owned version, the registration itself as the identity
-source, and the allowlisted settings it supplies with the placement's explicit overrides
-applied on top. Nothing here writes: no row, field, binding or index entry is created,
-repaired or updated.
+Callers hand in the block from the branch they are serving: the published branch for
+learners and service callbacks, the draft branch for Studio preview. They receive the
+registration-owned version, the registration itself as the identity source, and the
+allowlisted settings it supplies with the placement's explicit overrides applied on top.
+Nothing here writes: no row, field, binding or index entry is created, repaired or updated.
 
 Registration authority: the selected registration supplies the version, the identity and
 the default of every Appendix A allowlisted field, and a placement overrides only those
@@ -18,10 +17,10 @@ external, without a selection or a registration read.
 Binding validation lives in one helper (_binding) that both public entry points call: the
 canonical selection read, the registration lookup, the active check and the destination
 coverage check each exist once. Launch-only checks stay separate: an unusable version and
-an incomplete registration are launch failures, never binding states, so they never tell an
-author to reselect a perfectly selectable registration. A destination with no recognized
-course has no recognized coverage and is ineligible rather than exempt; no library-specific
-rule is added by this module.
+an incomplete registration are launch failures rather than binding states, so they do not
+tell an author to reselect a perfectly selectable registration. A destination with no
+recognized course has no recognized coverage and is ineligible rather than exempt; no
+library-specific rule is added by this module.
 
 The allowlist mirrors docs/decisions/0009-reusable-configuration-placement-allowlist.rst
 row for row, and a unit test parses that document to prove it. Both Launch URL rows are
@@ -86,9 +85,9 @@ class BindingState(str, Enum):
 
     ok means the selection names an existing, active registration that covers the
     destination. unbound means no selection. stale means the selection cannot resolve at
-    all -- malformed, deleted or inactive -- so the author may reselect. ineligible means
-    the registration exists and is active but its Creation Context does not cover the
-    destination; it is reported apart from unbound on purpose.
+    all (malformed, deleted or inactive), so the author may reselect. ineligible means the
+    registration exists and is active but its Creation Context does not cover the
+    destination, and it is reported separately from unbound.
     """
 
     OK = 'ok'
@@ -190,8 +189,8 @@ def resolve(block, *, require_active=True):
     require_active defaults to True: a deactivated registration is stale and cannot serve a
     launch or issue a token. A verification-only caller (checking an already-issued token
     or publishing a keyset for a message already sent) passes False to keep every other
-    check -- selection, existence, coverage, version, identity and completeness -- while
-    skipping only the active gate. It is never a fallback to a draft or another row.
+    check (selection, existence, coverage, version, identity and completeness) and skips
+    only the active gate. It is never a fallback to a draft or another row.
     """
     binding = _binding(block, require_active=require_active)
     if binding.external:

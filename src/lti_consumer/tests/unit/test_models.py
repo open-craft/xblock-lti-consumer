@@ -157,11 +157,10 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
 
     def test_an_unrecognized_stored_config_store_cannot_select_a_consumer(self):
         """
-        The removed config_store branch is not replaced by a fallback.
+        An unknown stored config_store value has no effect.
 
-        The stored selection used to raise NotImplementedError for an unknown value; now
-        the resolved version alone picks the builder, so an unknown stored value simply
-        has no effect.
+        The stored selection used to raise NotImplementedError for an unknown value. Now
+        the resolved version alone picks the builder.
         """
         self.lti_1p3_config.config_store = 'edX'
         resolved = resolved_placement(self.reusable_configuration)
@@ -895,8 +894,8 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         """
         An unbound placement denies identity and never creates or attaches a registration.
 
-        The removed identity accessors no longer exist: selection is the runtime's only
-        identity source, so an unselected placement is refused before any model read.
+        Selection is the runtime's only identity source, so an unselected placement is
+        refused before any model read.
         """
         xblock = make_xblock('lti_consumer', LtiConsumerXBlock, self.xblock_attributes)
         xblock.reusable_configuration_id = ''

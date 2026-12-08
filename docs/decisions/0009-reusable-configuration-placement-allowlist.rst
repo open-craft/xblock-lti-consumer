@@ -5,9 +5,9 @@ Status
 ======
 
 Accepted. This is a transcription of Appendix A of "Reusable LTI config:
-Functional Requirements" (the "Which settings are reusable?" allocation),
-recorded in the repository so that the placement resolver and the legacy
-cutover share one reviewable list. Recorded 2026-12-03.
+Functional Requirements" (the "Which settings are reusable?" allocation), so
+that the placement resolver and the legacy cutover share one reviewable list.
+Recorded 2026-12-03.
 
 Context
 ========
