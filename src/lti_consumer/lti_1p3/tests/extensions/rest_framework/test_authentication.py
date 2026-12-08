@@ -230,15 +230,3 @@ class TestLtiAuthentication(TestCase):
             mock_request.lti_resolved.configuration.passport_id,
             self.registration.passport_id,
         )
-
-    def test_an_issued_token_authenticates_after_registration_deactivation(self):
-        """
-        Existing bearer tokens stay verifiable; deactivation only stops new issuance.
-        """
-        self.registration.is_active = False
-        self.registration.save()
-        mock_request = self._make_request()
-
-        Lti1p3ApiAuthentication().authenticate(mock_request)
-
-        self.assertEqual(mock_request.lti_consumer, self.lti_consumer)

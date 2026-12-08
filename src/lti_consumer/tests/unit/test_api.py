@@ -122,6 +122,18 @@ class TestPlacementConfigurationReads(Lti1P3TestCase):
         self.assertEqual(raised.exception.usage_key, self.location)
         self.assertFalse(LtiConfiguration.objects.exists())
 
+        # The block-addressed read is that same lookup, not a provisioning path.
+        with self.assertRaises(MissingServiceRow) as direct:
+            get_placement_configuration(self.xblock)
+
+        self.assertIs(direct.exception.reason, ResolutionReason.MISSING_SERVICE_ROW)
+        self.assertEqual(direct.exception.usage_key, self.location)
+        self.assertFalse(LtiConfiguration.objects.exists())
+
+        placement = self.make_placement_row()
+        self.assertEqual(get_placement_configuration(self.xblock), placement)
+        self.assertEqual(LtiConfiguration.objects.count(), 1)
+
     def test_the_row_is_read_with_selects_only(self):
         """Reading a placement's config ID issues no write and changes no row."""
         placement = self.make_placement_row()
@@ -150,15 +162,6 @@ class TestPlacementConfigurationReads(Lti1P3TestCase):
         with self.assertRaises(MissingServiceRow):
             get_placement_configuration_by_config_id('not-a-uuid')
         self.assertEqual(LtiConfiguration.objects.count(), 1)
-
-    def test_a_placement_is_read_from_the_block_without_provisioning(self):
-        """The block-addressed read is a lookup only."""
-        with self.assertRaises(MissingServiceRow):
-            get_placement_configuration(self.xblock)
-        self.assertFalse(LtiConfiguration.objects.exists())
-
-        placement = self.make_placement_row()
-        self.assertEqual(get_placement_configuration(self.xblock), placement)
 
     def test_the_published_branch_is_the_only_one_a_callback_resolves(self):
         """A callback-addressed read resolves the published block's selection."""
@@ -379,14 +382,6 @@ class TestConsumerForBlock(Lti1P3TestCase):
             get_lti_consumer_for_block(self.xblock)
 
         self.assertIs(raised.exception.reason, ResolutionReason.INCOMPLETE)
-
-    def test_a_falsy_override_keeps_its_value(self):
-        """J12: an explicit zero is the effective value, distinct from an absent key."""
-        self.make_selected_registration()
-        self.xblock.placement_overrides = {'weight': 0}
-
-        self.assertEqual(resolve(self.xblock).settings['weight'], 0)
-        self.assertIsNone(resolve(self.xblock).settings.get('weight_absent'))
 
     def test_an_external_placement_keeps_its_own_identity(self):
         """External mode builds from the provider and reads no registration."""

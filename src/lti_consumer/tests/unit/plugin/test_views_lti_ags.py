@@ -112,11 +112,15 @@ class LtiAgsViewSetTokenTests(LtiAgsLineItemViewSetTestCase):
 
     def test_inactive_configuration_still_authenticates_issued_tokens(self):
         """
-        Already-issued tokens keep authenticating; inactivity only stops new launches/tokens.
+        A token issued while the registration was active keeps authenticating.
+
+        Deactivation stops new launches and new token issuance; it must not invalidate a
+        bearer token the tool already holds.
         """
-        self.lti_config.reusable_configuration.is_active = False
-        self.lti_config.reusable_configuration.save()
+        # Issue the token while the registration is still active, then deactivate it.
         self._set_lti_token('https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly')
+        self.configuration.is_active = False
+        self.configuration.save()
 
         response = self.client.get(self.lineitem_endpoint)
 
@@ -318,12 +322,14 @@ class LtiAgsViewSetLineItemTests(LtiAgsLineItemViewSetTestCase):
 
     def test_create_lineitem_ags_disabled(self):
         """
-        Test that LineItem creation returns 403 when AGS is disabled on the
-        registration, even with a correctly scoped token.
+        Test that reading and creating LineItems return 403 when AGS is disabled on the
+        registration, even with a correctly scoped token, and that no row is written.
         """
         self.configuration.lti_advantage_ags_mode = 'disabled'
         self.configuration.save()
         self._set_lti_token('https://purl.imsglobal.org/spec/lti-ags/scope/lineitem')
+
+        list_response = self.client.get(self.lineitem_endpoint)
 
         response = self.client.post(
             self.lineitem_endpoint,
@@ -337,6 +343,7 @@ class LtiAgsViewSetLineItemTests(LtiAgsLineItemViewSetTestCase):
             content_type="application/vnd.ims.lis.v2.lineitem+json",
         )
 
+        self.assertEqual(list_response.status_code, 403)
         self.assertEqual(response.status_code, 403)
         self.assertEqual(LtiAgsLineItem.objects.all().count(), 0)
 

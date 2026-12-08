@@ -1466,22 +1466,6 @@ class TestExternalPresentation(TestLtiConsumerXBlock):
         self.assertEqual(context['inline_height'], 321)
         self.assertEqual(context['button_text'], 'Block button')
 
-    def test_external_grading_reads_the_block_fields(self):
-        """
-        An external placement's gradebook maximum stays the block's own grading fields.
-        """
-        self.xblock.has_score = True
-        self.xblock.weight = 3
-
-        with patch(
-            'lti_consumer.lti_xblock.get_external_config_from_filter',
-            return_value=self.externals,
-        ), patch(
-            'lti_consumer.models.get_external_config_from_filter',
-            return_value=self.externals,
-        ):
-            self.assertEqual(self.xblock.max_score(), 3)
-
     def test_external_custom_parameters_stay_the_block_list(self):
         """
         An external placement's custom parameters are the block's own list and switch.

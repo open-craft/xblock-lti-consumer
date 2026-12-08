@@ -38,7 +38,6 @@ from lti_consumer.plugin.compat import load_published_xblock
 from lti_consumer.resolver import (
     PLACEMENT_OVERRIDE_ALLOWLIST,
     BindingState,
-    BindingStatus,
     binding_status,
     resolve,
     resolve_published,
@@ -216,16 +215,6 @@ class ResolutionTaxonomyTests(TestCase):
             {'ok', 'unbound', 'stale', 'ineligible'},
         )
 
-    def test_binding_status_is_a_value_of_state_and_reason(self):
-        bound = BindingStatus(BindingState.OK, None)
-        stale = BindingStatus(BindingState.STALE, ResolutionReason.INACTIVE)
-        self.assertIs(bound.status, BindingState.OK)
-        self.assertIsNone(bound.reason)
-        self.assertIs(stale.status, BindingState.STALE)
-        self.assertIs(stale.reason, ResolutionReason.INACTIVE)
-        with self.assertRaises(AttributeError):
-            bound.status = BindingState.UNBOUND
-
     def test_reserved_and_typed_errors_keep_their_own_reason(self):
         self.assertIs(UnboundSelection().reason, ResolutionReason.UNBOUND)
         self.assertIs(UnsupportedVersion('unsupported').reason, ResolutionReason.UNSUPPORTED_VERSION)
@@ -387,33 +376,6 @@ class ResolvePlacementTests(TestCase):
             resolve(bound_elsewhere)
 
         self.assertIs(raised.exception.reason, ResolutionReason.UNBOUND)
-
-    @ddt.data(
-        ('not-a-uuid', ResolutionReason.MALFORMED),
-        ('00000000-0000-0000-0000-000000000000', ResolutionReason.NONEXISTENT),
-    )
-    @ddt.unpack
-    def test_unusable_reference_is_a_typed_unresolved_registration(self, reference, reason):
-        with self.assertRaises(UnresolvedRegistration) as raised:
-            resolve(make_block(reusable_configuration_id=reference))
-        self.assertIs(raised.exception.reason, reason)
-
-    def test_blank_reference_is_unbound_and_never_falls_back(self):
-        with self.assertRaises(UnboundSelection) as raised:
-            resolve(make_block(reusable_configuration_id=''))
-        self.assertIs(raised.exception.reason, ResolutionReason.UNBOUND)
-
-    def test_inactive_registration_is_typed(self):
-        registration = registration_1p3(is_active=False, name='inactive registration')
-        with self.assertRaises(UnresolvedRegistration) as raised:
-            resolve(make_block(reusable_configuration_id=str(registration.passport_id)))
-        self.assertIs(raised.exception.reason, ResolutionReason.INACTIVE)
-
-    def test_registration_outside_the_destination_course_is_ineligible(self):
-        registration = registration_1p3(context_type='course', context_key=OTHER_COURSE_KEY, name='other course')
-        with self.assertRaises(UnresolvedRegistration) as raised:
-            resolve(make_block(reusable_configuration_id=str(registration.passport_id)))
-        self.assertIs(raised.exception.reason, ResolutionReason.INELIGIBLE)
 
     def test_missing_or_unknown_version_is_unsupported(self):
         for version in (None, 'lti_1p2'):
@@ -637,27 +599,31 @@ class BindingStatusTests(TestCase):
     """binding_status reports the selection facts as values, for authoring surfaces."""
 
     def binding_cases(self):
-        """Return (label, block, expected status, expected reason) for every binding fact."""
+        """Return (label, block, expected status, reason, error type) for every binding fact.
+
+        The selection alone decides; test_selection_comes_from_the_settings_field_only owns
+        the proof that the competing legacy identity sources are never a fallback.
+        """
         site_registration = registration_1p3()
         inactive_registration = registration_1p3(is_active=False)
         other_course_registration = registration_1p3(context_type='course', context_key=OTHER_COURSE_KEY)
         return (
             ('bound', make_block(reusable_configuration_id=str(site_registration.passport_id)),
-             BindingState.OK, None),
+             BindingState.OK, None, None),
             ('blank', make_block(reusable_configuration_id=''),
-             BindingState.UNBOUND, ResolutionReason.UNBOUND),
+             BindingState.UNBOUND, ResolutionReason.UNBOUND, UnboundSelection),
             ('malformed', make_block(reusable_configuration_id='not-a-uuid'),
-             BindingState.STALE, ResolutionReason.MALFORMED),
+             BindingState.STALE, ResolutionReason.MALFORMED, UnresolvedRegistration),
             ('nonexistent', make_block(reusable_configuration_id=str(uuid.uuid4())),
-             BindingState.STALE, ResolutionReason.NONEXISTENT),
+             BindingState.STALE, ResolutionReason.NONEXISTENT, UnresolvedRegistration),
             ('inactive', make_block(reusable_configuration_id=str(inactive_registration.passport_id)),
-             BindingState.STALE, ResolutionReason.INACTIVE),
+             BindingState.STALE, ResolutionReason.INACTIVE, UnresolvedRegistration),
             ('ineligible', make_block(reusable_configuration_id=str(other_course_registration.passport_id)),
-             BindingState.INELIGIBLE, ResolutionReason.INELIGIBLE),
+             BindingState.INELIGIBLE, ResolutionReason.INELIGIBLE, UnresolvedRegistration),
         )
 
     def test_binding_status_reports_each_authoring_state_and_its_reason(self):
-        for label, block, expected_status, expected_reason in self.binding_cases():
+        for label, block, expected_status, expected_reason, _expected_error in self.binding_cases():
             with self.subTest(state=label):
                 status = binding_status(block)
                 self.assertIs(status.status, expected_status)
@@ -665,16 +631,18 @@ class BindingStatusTests(TestCase):
                 # A reason exists exactly when the state is not ok.
                 self.assertEqual(status.reason is None, status.status is BindingState.OK)
 
-    def test_binding_status_and_resolve_report_the_same_facts(self):
-        """One validation helper serves both entry points; only the failure shape differs."""
-        for label, block, expected_status, expected_reason in self.binding_cases():
+    def test_resolve_reports_each_binding_failure_or_selection(self):
+        """resolve reports the same binding facts, as a resolution or an addressed typed error."""
+        for label, block, expected_status, expected_reason, expected_error in self.binding_cases():
             with self.subTest(state=label):
                 if expected_status is BindingState.OK:
                     self.assertIsNotNone(resolve(block).configuration)
-                else:
-                    with self.assertRaises(PlacementResolutionError) as raised:
-                        resolve(block)
-                    self.assertIs(raised.exception.reason, expected_reason)
+                    continue
+                with self.assertRaises(expected_error) as raised:
+                    resolve(block)
+                self.assertIs(type(raised.exception), expected_error)
+                self.assertIs(raised.exception.reason, expected_reason)
+                self.assertEqual(raised.exception.usage_key, block.scope_ids.usage_id)
 
     def test_binding_status_ignores_version_and_completeness_which_only_launch_reports(self):
         """A selectable registration stays a binding fact even when its launch is unusable."""

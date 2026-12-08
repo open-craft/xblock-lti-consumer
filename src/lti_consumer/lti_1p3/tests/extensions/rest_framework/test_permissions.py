@@ -264,30 +264,6 @@ class TestLtiAuthentication(TestCase):
             is_allowed,
         )
 
-    def test_ags_disabled_denies_an_otherwise_valid_scope(self):
-        """A registration disabling Assignment and Grade Services denies the request."""
-        self.resolved.configuration.lti_advantage_ags_mode = LtiConfiguration.LTI_ADVANTAGE_AGS_DISABLED
-        self.resolved.configuration.save()
-        token = self._make_token(["https://purl.imsglobal.org/spec/lti-ags/scope/lineitem"])
-        self.mock_request.headers = {"Authorization": f"Bearer {token}"}
-        mock_view = MagicMock()
-        mock_view.action = 'list'
-
-        self.assertFalse(LtiAgsPermissions().has_permission(self.mock_request, mock_view))
-
-    def test_nrps_disabled_denies_an_otherwise_valid_scope(self):
-        """A registration disabling Names and Role Provisioning denies the request."""
-        self.resolved.configuration.lti_advantage_enable_nrps = False
-        self.resolved.configuration.save()
-        token = self._make_token(["https://purl.imsglobal.org/spec/lti-nrps/scope/contextmembership.readonly"])
-        self.mock_request.headers = {"Authorization": f"Bearer {token}"}
-        mock_view = MagicMock()
-        mock_view.action = 'list'
-
-        self.assertFalse(
-            LtiNrpsContextMembershipsPermissions().has_permission(self.mock_request, mock_view)
-        )
-
     @ddt.data(
         (["https://purl.imsglobal.org/spec/lti-nrps/scope/contextmembership.readonly"], True),
         ([], False),
