@@ -13,9 +13,11 @@ import ddt
 import jwt
 from Cryptodome.PublicKey import RSA
 from django.conf import settings as dj_settings
+from django.db import connection
 from django.http import Http404
 from django.test import override_settings
 from django.test.testcases import TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from jwt.api_jwk import PyJWK, PyJWKSet
 from xblock.validation import Validation
@@ -1843,6 +1845,21 @@ class TestPublishedBranchConsistency(TestLtiConsumerXBlock):
         self.assertEqual(context['display_name'], 'Kept name')
         self.assertEqual(context['weight'], 4)
 
+    def test_a_stored_negative_weight_override_inherits(self):
+        """A stored weight the field's declared minimum refuses is dropped on read."""
+        field_data = self.xblock._field_data  # pylint: disable=protected-access
+        field_data._kvs.set(  # pylint: disable=protected-access
+            field_data._key(self.xblock, 'placement_overrides'),  # pylint: disable=protected-access
+            {'weight': -3},
+        )
+        self.serve_published()
+
+        with patch.object(LtiConsumerXBlock, 'get_lti_1p3_launch_data', return_value=None), \
+                patch('lti_consumer.api.get_lti_1p3_content_url', return_value='lti_1p3_content_url'):
+            context = self.xblock._get_context_for_template()  # pylint: disable=protected-access
+
+        self.assertEqual(context['weight'], 4)
+
 
 @ddt.ddt
 class TestLtiLaunchHandler(TestLtiConsumerXBlock):
@@ -2701,17 +2718,37 @@ class TestMaxScore(TestLtiConsumerXBlock):
 
     def test_max_score_resolves_settings_without_reading_the_row_or_building_a_consumer(self):
         """
-        A gradebook read is settings-only: it never looks up the service row and never
-        builds a consumer, so it cannot provision AGS or a 1.3 consumer.
+        A gradebook read is settings-only: one registration SELECT, no service row read and
+        no consumer build, so it cannot provision AGS or an LTI 1.3 consumer.
         """
         self.bind_placement(version=ReusableLtiConfiguration.LTI_1P3, enable_grading=True, grade_weight=4.0)
 
         with patch.object(LtiConfiguration, 'get_lti_consumer', autospec=True) as get_lti_consumer, \
-                patch('lti_consumer.api.get_placement_configuration') as get_placement:
+                patch('lti_consumer.api.get_placement_configuration') as get_placement, \
+                CaptureQueriesContext(connection) as captured:
             self.assertEqual(self.xblock.max_score(), 4.0)
 
         get_lti_consumer.assert_not_called()
         get_placement.assert_not_called()
+        self.assertEqual(len(captured.captured_queries), 1, captured.captured_queries)
+        self.assertIn('reusablelticonfiguration', captured.captured_queries[0]['sql'].lower())
+
+    def test_max_score_for_an_external_placement_needs_no_provider_or_database_read(self):
+        """
+        External grading is the block's own fields, so a gradebook read touches neither the
+        provider filter nor the database.
+        """
+        self.xblock.config_type = 'external'
+        self.xblock.external_config = 'test:external'
+        self.xblock.has_score = True
+        self.xblock.weight = 3
+
+        with patch('lti_consumer.lti_xblock.get_external_config_from_filter') as provider, \
+                CaptureQueriesContext(connection) as captured:
+            self.assertEqual(self.xblock.max_score(), 3)
+
+        provider.assert_not_called()
+        self.assertEqual(captured.captured_queries, [])
 
 
 class TestSetScore(TestLtiConsumerXBlock):

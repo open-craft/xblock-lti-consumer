@@ -127,6 +127,25 @@ class TestReusableOlx(SimpleTestCase):
         with self.assertRaises(ValueError):
             block.placement_overrides = overrides
 
+    @ddt.data(-1, -0.5, float("inf"), float("nan"))
+    def test_a_weight_override_must_be_finite_and_non_negative(self, weight):
+        """The authored weight honours the field's declared minimum and finiteness."""
+        block = self.parse({})
+        with self.assertRaises(ValueError):
+            block.placement_overrides = {"weight": weight}
+
+        self.assertEqual(
+            LtiConsumerXBlock.placement_overrides.from_json({"weight": weight, "display_name": "Kept"}),
+            {"display_name": "Kept"},
+        )
+
+    @ddt.data(0, 0.0, 2, 2.5)
+    def test_zero_and_positive_weights_are_valid_overrides(self, weight):
+        """Zero and positive weights stay valid authored overrides."""
+        block = self.parse({})
+        block.placement_overrides = {"weight": weight}
+        self.assertEqual(block.placement_overrides, {"weight": weight})
+
     def test_a_stored_override_map_drops_unusable_entries(self):
         """
         A map stored before validation existed is filtered on read, never raised on.
@@ -153,7 +172,7 @@ class TestReusableOlx(SimpleTestCase):
         field = LtiConsumerXBlock.placement_overrides
         self.assertEqual(field.from_json(stored), {})
 
-    @ddt.data("null", '{"button_text": null}', '["not-a-map"]', '{"launch_target": "popup"}')
+    @ddt.data("null", '{"button_text": null}', '["not-a-map"]', '{"launch_target": "popup"}', '{"weight": -1}')
     def test_invalid_overrides_rejected_on_import(self, serialized):
         """OLX cannot introduce null inheritance markers."""
         with self.assertRaises((TypeError, ValueError)):

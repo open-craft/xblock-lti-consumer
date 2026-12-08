@@ -4,10 +4,12 @@ Django REST Framework extensions for LTI 1.3 & LTI Advantage implementation.
 Implements a custom authentication class to be used by LTI Advantage extensions.
 """
 from django.contrib.auth.models import AnonymousUser
+from django.core.exceptions import ValidationError
 from django.utils.translation import gettext as _
 from rest_framework import authentication
 from rest_framework import exceptions
 
+from lti_consumer.exceptions import PlacementResolutionError, ReusableConfigurationUnavailable
 from lti_consumer.models import LtiConfiguration
 from lti_consumer.resolver import resolve_published
 
@@ -53,9 +55,14 @@ class Lti1p3ApiAuthentication(authentication.BaseAuthentication):
         # Retrieve LTI configuration or fail if it doesn't exist
         try:
             lti_configuration = LtiConfiguration.objects.get(pk=lti_config_id)
+        except (LtiConfiguration.DoesNotExist, ValidationError, ValueError) as err:
+            msg = _('LTI configuration not found.')
+            raise exceptions.AuthenticationFailed(msg) from err
+
+        try:
             resolved = resolve_published(lti_configuration.location, require_active=False)
             lti_consumer = lti_configuration.get_lti_consumer(resolved)
-        except Exception as err:
+        except (PlacementResolutionError, ReusableConfigurationUnavailable) as err:
             msg = _('LTI configuration not found.')
             raise exceptions.AuthenticationFailed(msg) from err
 

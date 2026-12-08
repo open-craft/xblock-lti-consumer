@@ -42,7 +42,9 @@ def covers_course(configuration, course_key):
     This is the one destination-coverage rule shared by the placement resolver, the
     import path, the Studio paste preflight and the picker: site covers every course,
     a course context covers that course, and an organization context covers the courses
-    of its organization. It does not depend on the actor: coverage is a property of the
+    of its organization. A custom course (CCX) is covered by a context naming the course
+    it runs under as well as by one naming the custom course itself; nothing narrower
+    covers either. It does not depend on the actor: coverage is a property of the
     stored Creation Context and the destination, not of who is asking. It takes no policy
     instance, reads no platform fact and raises nothing: an unassigned,
     unknown or malformed context, and a destination that is not a course, cover nothing.
@@ -62,7 +64,9 @@ def covers_course(configuration, course_key):
             context_key = _canonical_course_key(configuration.context_key)
         except ReusableConfigurationError:
             return False
-        return context_key == destination
+        return context_key == destination or (
+            isinstance(destination, CCXLocator) and context_key == destination.to_course_locator()
+        )
     return False
 
 

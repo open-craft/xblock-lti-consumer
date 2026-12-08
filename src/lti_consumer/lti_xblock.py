@@ -51,6 +51,7 @@ What is supported:
 """
 
 import logging
+import math
 import re
 import urllib.parse
 from collections import namedtuple
@@ -242,10 +243,10 @@ class ConfigurationReference(String):
 def _override_entry_error(key, item):
     """Return why one authored override entry is not a usable override, or None.
 
-    Each allowlisted value must have the type, and one of the declared values, of its own
-    block field. Values are checked, never coerced: an explicit falsy override (``''``,
-    ``False``, ``0``, ``[]``) is valid and stays as authored, and a key outside the
-    allowlist is inert.
+    Each allowlisted value must have the type its block field declares and satisfy its
+    declared values or bounds; a numeric value must be finite. Values are checked, never
+    coerced: an explicit falsy override (``''``, ``False``, ``0``, ``[]``) is valid and
+    stays as authored, and a key outside the allowlist is inert.
     """
     # pylint: disable=import-outside-toplevel
     from lti_consumer.resolver import PLACEMENT_OVERRIDE_ALLOWLIST
@@ -265,6 +266,11 @@ def _override_entry_error(key, item):
             valid = isinstance(item, bool)
         elif field_class is Float:
             valid = isinstance(item, (int, float)) and not isinstance(item, bool)
+            if valid and isinstance(item, float) and not math.isfinite(item):
+                return f"The {key} override must be a finite number."
+            minimum = field.values.get('min') if isinstance(field.values, dict) else None
+            if valid and minimum is not None and item < minimum:
+                return f"The {key} override must be at least {minimum}."
         elif field_class is Integer:
             valid = isinstance(item, int) and not isinstance(item, bool)
         elif field_class is List:
@@ -2123,7 +2129,7 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
 
         if resolved is None:
             try:
-                resolved = self._with_effective_version(resolve(self))
+                resolved = resolve(self)
             except (PlacementResolutionError, ReusableConfigurationUnavailable) as exc:
                 log.info("No authoritative grading settings for %s: %s", self.scope_ids.usage_id, exc)
                 return None, None

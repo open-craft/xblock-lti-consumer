@@ -10,6 +10,7 @@ from django.test.testcases import TestCase
 from opaque_keys.edx.keys import UsageKey
 from rest_framework import exceptions
 
+from lti_consumer.exceptions import ReusableConfigurationUnavailable
 from lti_consumer.lti_1p3.consumer import LtiConsumer1p3
 from lti_consumer.lti_1p3.extensions.rest_framework.authentication import Lti1p3ApiAuthentication
 from lti_consumer.lti_xblock import LtiConsumerXBlock
@@ -148,6 +149,69 @@ class TestLtiAuthentication(TestCase):
         with self.assertRaises(exceptions.AuthenticationFailed):
             auth = Lti1p3ApiAuthentication()
             auth.authenticate(mock_request)
+
+    def test_a_malformed_config_id_is_denied(self):
+        """
+        A non-numeric config ID in the URL is an authentication denial, not a server error.
+        """
+        mock_request = self._make_request()
+        mock_request.parser_context = {"kwargs": {"lti_config_id": 'not-a-config-id'}}
+
+        with self.assertRaises(exceptions.AuthenticationFailed):
+            Lti1p3ApiAuthentication().authenticate(mock_request)
+
+    def test_a_placement_without_a_published_block_is_denied(self):
+        """
+        A placement with no published branch cannot serve an LTI Advantage request.
+        """
+        mock_request = self._make_request()
+
+        with patch('lti_consumer.resolver.compat.load_published_xblock', return_value=None):
+            with self.assertRaises(exceptions.AuthenticationFailed):
+                Lti1p3ApiAuthentication().authenticate(mock_request)
+
+    def test_an_unbound_published_placement_is_denied(self):
+        """
+        A published placement with no selected registration is denied at the auth seam.
+        """
+        mock_request = self._make_request()
+        unbound_block = make_xblock('lti_consumer', LtiConsumerXBlock, {})
+        unbound_block.scope_ids = unbound_block.scope_ids._replace(
+            usage_id=self.location, def_id=self.location,
+        )
+
+        with patch(
+            'lti_consumer.resolver.compat.load_published_xblock',
+            return_value=unbound_block,
+        ):
+            with self.assertRaises(exceptions.AuthenticationFailed):
+                Lti1p3ApiAuthentication().authenticate(mock_request)
+
+    def test_a_failed_consumer_build_is_denied(self):
+        """
+        A registration that cannot build a usable consumer is an authentication denial.
+        """
+        mock_request = self._make_request()
+
+        with patch(
+            'lti_consumer.models.LtiConfiguration.get_lti_consumer',
+            side_effect=ReusableConfigurationUnavailable('The registration has no signing key.'),
+        ):
+            with self.assertRaises(exceptions.AuthenticationFailed):
+                Lti1p3ApiAuthentication().authenticate(mock_request)
+
+    def test_an_unexpected_platform_failure_surfaces(self):
+        """
+        A modulestore or platform failure is reported as itself, not as an auth denial.
+        """
+        mock_request = self._make_request()
+
+        with patch(
+            'lti_consumer.resolver.compat.load_published_xblock',
+            side_effect=RuntimeError('modulestore unavailable'),
+        ):
+            with self.assertRaises(RuntimeError):
+                Lti1p3ApiAuthentication().authenticate(mock_request)
 
     def test_lti_login_succeeds(self):
         """

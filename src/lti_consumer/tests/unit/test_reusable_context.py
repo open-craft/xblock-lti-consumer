@@ -593,6 +593,31 @@ class DestinationCoverageTests(SimpleTestCase):
             with self.subTest(branch=branch):
                 self.assertTrue(covers_course(course, CourseKey.from_string(COURSE_KEY).for_branch(branch)))
 
+    def test_a_custom_course_is_covered_as_the_course_it_runs_under(self):
+        parent_course_context = self.configuration('course', COURSE_KEY)
+        custom_course_context = self.configuration('course', CCX_KEY)
+        self.assertTrue(covers_course(parent_course_context, CourseKey.from_string(CCX_KEY)))
+        self.assertTrue(covers_course(custom_course_context, CourseKey.from_string(CCX_KEY)))
+
+        self.assertFalse(
+            covers_course(custom_course_context, CourseKey.from_string('ccx-v1:Org+Course+Run+ccx@2')),
+            'a custom course context covers that custom course alone',
+        )
+        self.assertTrue(
+            covers_course(parent_course_context, CourseKey.from_string('ccx-v1:Org+Course+Run+ccx@2')),
+            'the course it runs under covers every custom course running that course',
+        )
+        self.assertFalse(
+            covers_course(parent_course_context, CourseKey.from_string('ccx-v1:Other+Course+Run+ccx@1')),
+            'a custom course of an unrelated course is never covered',
+        )
+        for destination in (COURSE_KEY, OTHER_KEY, OTHER_RUN_KEY):
+            with self.subTest(destination=destination):
+                self.assertFalse(
+                    covers_course(custom_course_context, CourseKey.from_string(destination)),
+                    'a custom course context never widens to the course it runs under or a sibling run',
+                )
+
     def test_organization_context_covers_courses_of_that_organization_only(self):
         organization_context = self.configuration('organization', 'org')
         self.assertTrue(covers_course(organization_context, CourseKey.from_string(COURSE_KEY)))
@@ -602,6 +627,12 @@ class DestinationCoverageTests(SimpleTestCase):
             'the organization short name is stored lowercased and compared case-insensitively',
         )
         self.assertFalse(covers_course(organization_context, CourseKey.from_string(OTHER_KEY)))
+
+    def test_site_and_organization_contexts_cover_a_custom_course_destination(self):
+        custom_destination = CourseKey.from_string(CCX_KEY)
+        self.assertTrue(covers_course(self.configuration('site', ''), custom_destination))
+        self.assertTrue(covers_course(self.configuration('organization', 'org'), custom_destination))
+        self.assertFalse(covers_course(self.configuration('organization', 'other'), custom_destination))
 
     def test_unassigned_unknown_or_malformed_contexts_cover_nothing(self):
         destination = CourseKey.from_string(COURSE_KEY)
