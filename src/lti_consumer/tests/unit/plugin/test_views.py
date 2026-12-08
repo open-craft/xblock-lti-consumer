@@ -213,6 +213,33 @@ class TestLti1p3KeysetEndpoint(TestBaseWithPatch):
         self.assertEqual(response.status_code, 404)
         self.assertEqual(response.content, b'')
 
+    def test_a_placement_without_a_launch_url_still_publishes_its_keyset(self):
+        """
+        A keyset read needs the published selection, its coverage and the identity, not a
+        launch URL: a registration that cannot launch yet is still verifiable.
+        """
+        ReusableLtiConfiguration.objects.filter(pk=self.configuration.pk).update(lti_1p3_launch_url='')
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            json.loads(response.content.decode('utf-8')),
+            json.loads(self.configuration.lti_1p3_internal_public_jwk),
+        )
+
+    def test_the_location_route_still_requires_destination_coverage(self):
+        """
+        Coverage is a binding check: an out-of-course registration publishes no keyset.
+        """
+        self.configuration.context_type = 'course'
+        self.configuration.context_key = 'course-v1:Other+Course+Run'
+        self.configuration.save()
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 404)
+
     @patch('lti_consumer.plugin.views.get_external_config_from_filter')
     def test_an_external_placement_publishes_the_external_keyset(self, filter_mock):
         """
@@ -314,7 +341,6 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
 
         self.location = 'block-v1:course+test+2020+type@problem+block@test'
         self.url = '/lti_consumer/v1/launch/'
-        # Identity, launch settings and redirect URIs belong to the registration.
         self.configuration = make_reusable_configuration(
             lti_1p3_client_id='launch-client-id',
             lti_1p3_launch_url='http://tool.example/launch',
@@ -690,6 +716,45 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         self.assertIn("state", content)
         self.assertIn("hello-world", content)
 
+    def test_a_blank_external_configuration_id_is_denied(self):
+        """
+        A row with no external configuration ID is a misconfigured launch, not a 500.
+        """
+        self.xblock.config_type = 'external'
+        self.xblock.external_config = ''
+        self.config.config_store = LtiConfiguration.CONFIG_EXTERNAL
+        self.config.external_id = ''
+        self.config.save()
+
+        with patch('lti_consumer.models.get_external_config_from_filter') as provider:
+            response = self.client.get(self.url, self._valid_launch_params())
+
+        self.assertEqual(response.status_code, 404)
+        provider.assert_not_called()
+
+    @patch('lti_consumer.plugin.views.track_event')
+    def test_launch_telemetry_reports_the_resolved_version(self, track_event_mock):
+        """
+        Launch telemetry names the version the placement resolved, not a derived row field.
+
+        The placement row's stored version is bookkeeping: the registration's version is
+        what the callback serves and what the tool is told.
+        """
+        self.config.version = LtiConfiguration.LTI_1P1
+        self.config.save()
+
+        response = self.client.get(self.url, self._valid_launch_params())
+
+        self.assertEqual(response.status_code, 200)
+        track_event_mock.assert_called_once_with(
+            'xblock.launch_request',
+            {
+                'lti_version': ReusableLtiConfiguration.LTI_1P3,
+                'user_roles': 'student',
+                'launch_url': 'https://tool.example',
+            },
+        )
+
     def test_launch_callback_endpoint_fails(self):
         """
         Test that the LTI 1.3 callback endpoint correctly display an error message.
@@ -771,7 +836,6 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         deep_link_url = "http://tool.example/lti-advantage-select"
         self._setup_deep_linking(user_role='staff')
 
-        # The registration owns the redirect URIs and the platform deep-linking URL.
         self.configuration.lti_advantage_deep_linking_enabled = dl_enabled
         self.configuration.lti_advantage_deep_linking_launch_url = deep_link_url
         self.configuration.lti_1p3_redirect_uris = [redirect_uri]
@@ -1155,6 +1219,22 @@ class TestLti1p3AccessTokenEndpoint(TestBaseWithPatch):
         # Reset to 1P3 so other tests aren't affected.
         self.configuration.version = ReusableLtiConfiguration.LTI_1P3
         self.configuration.save()
+
+    def test_a_placement_without_a_launch_url_is_still_denied_a_token(self):
+        """
+        A placement-addressed token keeps its launch requirements; only the keyset read
+        dropped them. The direct registration route is unchanged too.
+        """
+        ReusableLtiConfiguration.objects.filter(pk=self.configuration.pk).update(lti_1p3_launch_url='')
+
+        body = urllib.parse.urlencode(self.get_body(create_jwt(self.key, {})))
+        response = self.client.post(
+            reverse('lti_consumer:lti_consumer.access_token_via_location', args=[str(self.location)]),
+            data=body,
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 404)
 
     def test_a_configuration_without_a_placement_serves_a_token(self):
         """

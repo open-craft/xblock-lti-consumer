@@ -22,8 +22,6 @@ from .lti_1p1.oauth import verify_oauth_body_signature
 
 log = logging.getLogger(__name__)
 
-#: Sentinel for an argument the caller did not supply, so an explicit None (an ungraded
-#: placement) is never mistaken for "resolve the maximum yourself".
 _MAX_SCORE_NOT_GIVEN = object()
 
 

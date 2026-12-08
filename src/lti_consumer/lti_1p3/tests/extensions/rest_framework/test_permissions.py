@@ -61,8 +61,7 @@ class TestLtiAuthentication(TestCase):
             version=LtiConfiguration.LTI_1P3,
         )
 
-        # Create mock request. Service permissions read the placement's published
-        # resolution, so give them a real registration instead of MagicMock settings.
+        # Create mock request
         self.registration = make_reusable_configuration(
             lti_1p3_launch_url='http://tool.example/launch',
             lti_advantage_enable_nrps=True,

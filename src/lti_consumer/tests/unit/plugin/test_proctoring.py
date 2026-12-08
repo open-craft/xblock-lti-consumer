@@ -63,7 +63,6 @@ class TestLti1p3ProctoringStartProctoringAssessmentEndpoint(TestBaseWithPatch):
             reusable_configuration=self.configuration,
         )
 
-        # The callback resolves the published branch; serve the placement's block there.
         self.published_block = make_published_block(
             self.resource_link_id,
             reusable_configuration_id=str(self.configuration.passport_id),
@@ -136,8 +135,6 @@ class TestLti1p3ProctoringStartProctoringAssessmentEndpoint(TestBaseWithPatch):
             * kwargs: Keyword arguments representing key, value pairs to include in the JWT token. This allows callers
                 to override default claims in the JWT token.
         """
-        # The issuer is the registration's own client ID: the callback compares it with the
-        # published branch's resolved registration, never with the placement row.
         token = {
             "iss": self.configuration.lti_1p3_client_id,
             "https://purl.imsglobal.org/spec/lti/claim/message_type": "LtiStartAssessment",

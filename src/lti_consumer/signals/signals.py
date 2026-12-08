@@ -67,17 +67,9 @@ def publish_grade_on_score_update(sender, instance, **kwargs):  # pylint: disabl
         )
         return
 
-    # Grading settings come from the placement's published resolution: a reusable
-    # placement takes its grading switch, weight and past-due policy from the selected
-    # registration with explicit overrides applied, while an external placement keeps the
-    # block's own fields. A typed binding denial means this placement cannot publish a
-    # grade, so it is skipped rather than raised as a 500 from an accepted score callback.
     try:
         resolved = resolve_published(line_item.resource_link_id, require_active=False)
     except (PlacementResolutionError, ImportError) as exc:
-        # A typed denial, or a runtime with no platform modulestore to read the published
-        # branch from, cannot verify this placement: skip instead of raising from a score
-        # save. There is never a raw-field fallback.
         log.info(
             "LTI AGS grade publish skipped: score=%r resource_link_id=%s: %s.",
             instance,
@@ -87,12 +79,11 @@ def publish_grade_on_score_update(sender, instance, **kwargs):  # pylint: disabl
         return
 
     try:
-        # The user-bound block is still needed to apply the grade and evaluate deadlines.
-        block = compat.load_block_as_user(line_item.resource_link_id)
+        user_bound_block = compat.load_block_as_user(line_item.resource_link_id)
         if resolved.external:
-            has_score = block.has_score
-            accept_grades_past_due = block.accept_grades_past_due
-            max_score = block.max_score()
+            has_score = user_bound_block.has_score
+            accept_grades_past_due = user_bound_block.accept_grades_past_due
+            max_score = user_bound_block.max_score()
         else:
             has_score = resolved.settings['has_score']
             accept_grades_past_due = resolved.settings['accept_grades_past_due']
@@ -107,7 +98,7 @@ def publish_grade_on_score_update(sender, instance, **kwargs):  # pylint: disabl
             )
         else:
             # Only evaluated when the block is graded, and reused by the log below.
-            is_past_due = block.is_past_due()
+            is_past_due = user_bound_block.is_past_due()
             if not is_past_due or accept_grades_past_due:
                 # Map external ID to platform user
                 user = compat.get_user_from_external_user_id(instance.user_id)
@@ -122,11 +113,11 @@ def publish_grade_on_score_update(sender, instance, **kwargs):  # pylint: disabl
                 # the LMS database.
                 log.info(
                     "Publishing LTI grade from block %s to LMS. User: %s (score: %s)",
-                    block.scope_ids.usage_id,
+                    user_bound_block.scope_ids.usage_id,
                     user,
                     score,
                 )
-                block.set_user_module_score(user, score, max_score, instance.comment)
+                user_bound_block.set_user_module_score(user, score, max_score, instance.comment)
             else:
                 log.info(
                     "LTI AGS grade publish skipped: score=%r resource_link_id=%s has_score=%s "

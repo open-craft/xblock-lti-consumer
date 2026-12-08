@@ -14,7 +14,7 @@ from unittest.mock import Mock, call, patch
 
 from ccx_keys.locator import CCXLocator
 from django.test import SimpleTestCase
-from opaque_keys.edx.locator import CourseLocator, LibraryLocator
+from opaque_keys.edx.locator import CourseLocator, LibraryLocator, LibraryLocatorV2, LibraryUsageLocatorV2
 
 import lti_consumer
 from lti_consumer.plugin import compat
@@ -213,6 +213,13 @@ class OtherPlatformAdaptersTests(SimpleTestCase):
             self.assertTrue(compat.user_is_course_admin(user, course_key))
         instructor_role.assert_called_once_with(course_key)
         role.has_user.assert_called_once_with(user)
+
+    def test_a_published_branch_is_read_only_for_a_course_backed_placement(self):
+        """A library key or a missing location has no published course branch to read."""
+        library_key = LibraryUsageLocatorV2(LibraryLocatorV2('OpenX', 'demo'), 'problem', 'block-1')
+
+        self.assertIsNone(compat.load_published_xblock(library_key))
+        self.assertIsNone(compat.load_published_xblock(None))
 
 
 class LazyPlatformImportTests(SimpleTestCase):

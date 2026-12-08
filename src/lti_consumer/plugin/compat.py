@@ -118,7 +118,16 @@ def load_enough_xblock(location: UsageKey):  # pragma: nocover
 
 
 def load_published_xblock(location):  # pragma: nocover
-    """Load the published branch of a course block, or nothing when it has no published version."""
+    """Load the published branch of a course block, or nothing when it has no published version.
+
+    Only a course-backed placement has a published branch here. A library block, any other
+    unsupported key and a missing location have none, and no library block or draft branch
+    is read in their place, so they report nothing before any modulestore work instead of
+    failing on the key.
+    """
+    if not isinstance(getattr(location, 'context_key', None), CourseKey):
+        return None
+
     # pylint: disable=import-error,import-outside-toplevel
     from xmodule.modulestore import ModuleStoreEnum
     from xmodule.modulestore.django import modulestore

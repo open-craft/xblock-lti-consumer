@@ -794,14 +794,17 @@ class LtiConfiguration(models.Model):
         """
         Return the external resuable configuration.
         """
+        if not self.external_id:
+            raise ReusableConfigurationUnavailable(
+                f"LTI configuration {self.config_id} has no external configuration ID."
+            )
         return get_external_config_from_filter({}, self.external_id)
 
     def get_external_version(self):
         """
         Return the LTI version an external configuration supplies.
 
-        The stored version is the historical single-source fallback for an external
-        provider that omits one; no other mode reads it.
+        The stored version is the historical fallback for a provider that omits one.
         """
         return self.external_config.get('version') or self.version
 
@@ -820,7 +823,7 @@ class LtiConfiguration(models.Model):
             configuration.lti_1p1_client_secret,
         )
 
-    def _get_external_consumer(self):
+    def _get_external_consumer(self, *, seed_declarative_line_item=True):
         """
         Return the consumer an external configuration owns.
 
@@ -848,7 +851,12 @@ class LtiConfiguration(models.Model):
             identity = identity._replace(deployment_id="1")
         # An external provider's launch URL may be replaced by the block's own URL.
         settings = settings._replace(launch_url=self._external_launch_url(settings.launch_url))
-        return self._build_lti_1p3_consumer(LtiAdvantageConsumer, identity, settings)
+        return self._build_lti_1p3_consumer(
+            LtiAdvantageConsumer,
+            identity,
+            settings,
+            seed_declarative_line_item=seed_declarative_line_item,
+        )
 
     def _lti_1p3_settings(self, resolved):
         """
@@ -917,14 +925,14 @@ class LtiConfiguration(models.Model):
         """
         return self._lti_1p3_settings(resolved).nrps_enabled
 
-    def _setup_lti_1p3_ags(self, consumer, settings, placement_settings=None):
+    def _setup_lti_1p3_ags(self, consumer, settings, placement_settings=None, *, seed_declarative_line_item=True):
         """
         Set up LTI 1.3 Advantage Assigment and Grades Services.
 
-        placement_settings is the resolved allowlisted settings of a reusable
-        placement. Its grading values label the declarative LineItem; the block is only
-        loaded for content values the allowlist does not carry (the dates), and for the
-        external mode, which keeps its own block-sourced defaults.
+        placement_settings labels the declarative LineItem; the published block supplies
+        the values the allowlist does not carry (the dates), and every value for the
+        external mode. seed_declarative_line_item is False for a branch the published
+        callbacks do not serve, so a preview never creates the shared row.
         """
         lti_advantage_ags_mode = settings.ags_mode
 
@@ -937,12 +945,9 @@ class LtiConfiguration(models.Model):
         # If using the declarative approach, we should create a LineItem if it
         # doesn't exist. This is because on this mode the tool is not able to create
         # and manage lineitems using the AGS endpoints.
-        if not lineitem and lti_advantage_ags_mode == self.LTI_ADVANTAGE_AGS_DECLARATIVE:
-            try:
-                block = compat.load_enough_xblock(self.location)
-            except ValueError:  # There is no location to load the block
-                block = None
-
+        if (not lineitem and lti_advantage_ags_mode == self.LTI_ADVANTAGE_AGS_DECLARATIVE and
+                seed_declarative_line_item):
+            block = self._declarative_line_item_block()
             if block:
                 default_values = {
                     'resource_id': self.location,
@@ -954,29 +959,18 @@ class LtiConfiguration(models.Model):
 
                 if hasattr(block, 'due'):
                     default_values['end_date_time'] = block.due
-            else:
-                # TODO find a way to make these defaults more sensible
-                default_values = {
-                    'resource_id': self.location,
-                    'score_maximum': 100,
-                    'label': 'LTI Consumer at ' + str(self.location)
-                }
 
-            if placement_settings is not None:
-                # A reusable placement's allowlisted settings are the grading source. A
-                # present value is authoritative even when falsy, so an explicit zero
-                # weight or blank label is kept instead of inherited from the block.
-                if 'weight' in placement_settings:
-                    default_values['score_maximum'] = placement_settings['weight']
-                if 'display_name' in placement_settings:
-                    default_values['label'] = placement_settings['display_name']
+                if placement_settings is not None:
+                    if 'weight' in placement_settings:
+                        default_values['score_maximum'] = placement_settings['weight']
+                    if 'display_name' in placement_settings:
+                        default_values['label'] = placement_settings['display_name']
 
-            # create LineItem if there is none for current lti configuration
-            lineitem = LtiAgsLineItem.objects.create(
-                lti_configuration=self,
-                resource_link_id=self.location,
-                **default_values
-            )
+                lineitem = LtiAgsLineItem.objects.create(
+                    lti_configuration=self,
+                    resource_link_id=self.location,
+                    **default_values
+                )
 
         consumer.enable_ags(
             lineitems_url=get_lti_ags_lineitems_url(self.id),
@@ -985,6 +979,14 @@ class LtiConfiguration(models.Model):
                 lti_advantage_ags_mode == self.LTI_ADVANTAGE_AGS_PROGRAMMATIC
             )
         )
+
+    def _declarative_line_item_block(self):
+        """Return the published block whose content seeds the declarative LineItem, or None."""
+        if self.location is None:
+            return None
+        # pylint: disable=import-outside-toplevel
+        from lti_consumer.plugin.compat import load_published_xblock
+        return load_published_xblock(self.location)
 
     def _setup_lti_1p3_deep_linking(self, consumer, settings):
         """
@@ -1017,7 +1019,7 @@ class LtiConfiguration(models.Model):
         except NotImplementedError as exc:
             log.exception("Error setting up LTI 1.3 Advantage Names and Role Provisioning Services: %s", exc)
 
-    def _get_lti_1p3_consumer(self, resolved):
+    def _get_lti_1p3_consumer(self, resolved, *, seed_declarative_line_item=True):
         """
         Return an LTI 1.3 consumer for one resolved reusable placement.
 
@@ -1028,12 +1030,24 @@ class LtiConfiguration(models.Model):
         settings = self._lti_1p3_settings(resolved)
         identity = resolved.configuration.get_runtime_identity()
 
-        # LTI Proctoring Services is not supported for an external configuration, which
-        # never reaches this builder.
         consumer_class = LtiProctoringConsumer if self.lti_1p3_proctoring_enabled else LtiAdvantageConsumer
-        return self._build_lti_1p3_consumer(consumer_class, identity, settings, resolved.settings)
+        return self._build_lti_1p3_consumer(
+            consumer_class,
+            identity,
+            settings,
+            resolved.settings,
+            seed_declarative_line_item=seed_declarative_line_item,
+        )
 
-    def _build_lti_1p3_consumer(self, consumer_class, identity, settings, placement_settings=None):
+    def _build_lti_1p3_consumer(
+        self,
+        consumer_class,
+        identity,
+        settings,
+        placement_settings=None,
+        *,
+        seed_declarative_line_item=True,
+    ):
         """
         Build one LTI 1.3 consumer and attach the Advantage services it enables.
 
@@ -1044,14 +1058,19 @@ class LtiConfiguration(models.Model):
         consumer = build_lti_1p3_consumer(consumer_class, identity, settings)
 
         if isinstance(consumer, LtiAdvantageConsumer):
-            self._setup_lti_1p3_ags(consumer, settings, placement_settings)
+            self._setup_lti_1p3_ags(
+                consumer,
+                settings,
+                placement_settings,
+                seed_declarative_line_item=seed_declarative_line_item,
+            )
             self._setup_lti_1p3_deep_linking(consumer, settings)
             self._setup_lti_1p3_nrps(consumer, settings)
 
         return consumer
 
     @function_trace('lti_consumer.models.LtiConfiguration.get_lti_consumer')
-    def get_lti_consumer(self, resolved):
+    def get_lti_consumer(self, resolved, *, seed_declarative_line_item=True):
         """
         Return the consumer for one resolved placement.
 
@@ -1060,12 +1079,18 @@ class LtiConfiguration(models.Model):
         Studio preview. No stored selection, retained passport row, derived foreign key or
         block field is consulted, so a placement with no usable selection, registration or
         version cannot be served.
+
+        seed_declarative_line_item is False when the published callbacks do not serve the
+        caller's branch, so a preview never creates the shared declarative LineItem.
         """
         if resolved.external:
-            return self._get_external_consumer()
+            return self._get_external_consumer(seed_declarative_line_item=seed_declarative_line_item)
         if resolved.version == self.LTI_1P1:
             return self._get_lti_1p1_consumer(resolved)
-        return self._get_lti_1p3_consumer(resolved)
+        return self._get_lti_1p3_consumer(
+            resolved,
+            seed_declarative_line_item=seed_declarative_line_item,
+        )
 
     def get_lti_1p3_redirect_uris(self, resolved):
         """

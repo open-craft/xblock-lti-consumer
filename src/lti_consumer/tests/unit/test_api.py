@@ -23,7 +23,6 @@ from lti_consumer.api import (
     get_lti_consumer_for_block,
     get_placement_configuration,
     get_placement_configuration_by_config_id,
-    get_placement_configuration_by_usage_id,
     resolve_published_placement,
     validate_lti_1p3_launch_data,
 )
@@ -150,19 +149,6 @@ class TestPlacementConfigurationReads(Lti1P3TestCase):
             get_placement_configuration_by_config_id(_test_config_id)
         with self.assertRaises(MissingServiceRow):
             get_placement_configuration_by_config_id('not-a-uuid')
-        self.assertEqual(LtiConfiguration.objects.count(), 1)
-
-    def test_a_placement_is_addressed_by_usage_id_without_creating_one(self):
-        """A usage-addressed read returns an existing row and reports an unusable key."""
-        placement = self.make_placement_row()
-
-        self.assertEqual(get_placement_configuration_by_usage_id(str(self.location)), placement)
-        self.assertEqual(get_placement_configuration_by_usage_id(self.location), placement)
-
-        with self.assertRaises(MissingServiceRow):
-            get_placement_configuration_by_usage_id(str(self.other_location))
-        with self.assertRaises(MissingServiceRow):
-            get_placement_configuration_by_usage_id('not-a-usage-key')
         self.assertEqual(LtiConfiguration.objects.count(), 1)
 
     def test_a_placement_is_read_from_the_block_without_provisioning(self):
@@ -936,7 +922,6 @@ class TestGetLti1p3LaunchUrl(Lti1P3TestCase):
         )
 
         self.assertTrue(launch_url.startswith('https://external.example/oidc?'), launch_url)
-        # The block's selected registration is not a source in external mode.
         self.assertNotIn('tool.example', launch_url)
 
     def test_unbound_placement_cannot_start_a_launch(self):

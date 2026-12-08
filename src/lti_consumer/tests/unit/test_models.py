@@ -90,6 +90,13 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self._load_block_patch = patcher.start()
         self._load_block_patch.return_value = self.xblock
 
+        published_patcher = patch(
+            'lti_consumer.plugin.compat.load_published_xblock',
+        )
+        self.addCleanup(published_patcher.stop)
+        self._published_block_patch = published_patcher.start()
+        self._published_block_patch.return_value = self.xblock
+
         # Runtime identity, keys and binding live on the reusable configurations only.
         self.reusable_configuration = make_reusable_configuration(
             lti_1p3_launch_url=LAUNCH_URL,
@@ -126,6 +133,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.lti_1p3_config_external = LtiConfiguration.objects.create(
             version=LtiConfiguration.LTI_1P3,
             config_store=LtiConfiguration.CONFIG_EXTERNAL,
+            external_id='test:external',
             location=self.xblock_3.scope_ids.usage_id,
         )
 
@@ -152,7 +160,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
 
         resolved_1p3 = resolved_placement(self.reusable_configuration)
         self.lti_1p1_config.get_lti_consumer(resolved_1p3)
-        lti_1p3_mock.assert_called_once_with(resolved_1p3)
+        lti_1p3_mock.assert_called_once_with(resolved_1p3, seed_declarative_line_item=True)
         lti_1p1_mock.assert_called_once()
 
     def test_an_unrecognized_stored_config_store_cannot_select_a_consumer(self):
@@ -168,7 +176,25 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         with patch.object(LtiConfiguration, '_get_lti_1p3_consumer') as lti_1p3_mock:
             self.lti_1p3_config.get_lti_consumer(resolved)
 
-        lti_1p3_mock.assert_called_once_with(resolved)
+        lti_1p3_mock.assert_called_once_with(resolved, seed_declarative_line_item=True)
+
+    def test_an_external_placement_without_an_external_id_fails_closed(self):
+        """
+        A NULL external ID is a typed failure, never a read of every configuration.
+
+        The column is nullable, so a legacy row can carry no provider source at all; the
+        filter would otherwise return every configuration as if it were this placement's.
+        """
+        self.lti_1p1_external.external_id = None
+        self.lti_1p1_external.save()
+
+        with patch('lti_consumer.models.get_external_config_from_filter') as filter_mock:
+            with self.assertRaises(ReusableConfigurationUnavailable):
+                self.lti_1p1_external.get_external_version()
+            with self.assertRaises(ReusableConfigurationUnavailable):
+                self.lti_1p1_external.get_lti_consumer(self.resolved_external())
+
+        filter_mock.assert_not_called()
 
     @patch("lti_consumer.models.LtiConsumer1p1")
     @patch("lti_consumer.models.get_external_config_from_filter")
@@ -448,6 +474,123 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         existing.refresh_from_db()
         self.assertEqual(existing.label, 'Existing label')
         self.assertEqual(existing.score_maximum, 4.0)
+
+    def test_a_preview_build_does_not_seed_the_declarative_line_item(self):
+        """
+        A branch the published callbacks do not serve never creates the shared LineItem.
+
+        The preview tool still enables the service, and the next published build creates
+        the row with the published weight and label, so a draft title or weight can never
+        become the shared declarative label.
+        """
+        self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
+        self.reusable_configuration.grade_weight = 7
+        self.reusable_configuration.display_name = 'Published label'
+        self.reusable_configuration.save()
+        self.xblock.weight = 2
+        self.xblock.display_name = 'Draft label'
+        self.xblock.start = datetime.now(timezone.utc)
+        self.xblock.due = datetime.now(timezone.utc) + timedelta(days=2)
+
+        preview = self.lti_1p3_config.get_lti_consumer(
+            resolved_placement(self.reusable_configuration, weight=2, display_name='Draft label'),
+            seed_declarative_line_item=False,
+        )
+
+        self.assertEqual(LtiAgsLineItem.objects.count(), 0)
+        ags_claim = preview.extra_claims['https://purl.imsglobal.org/spec/lti-ags/claim/endpoint']
+        self.assertIn(
+            'https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly',
+            ags_claim.get('scope')
+        )
+
+        self.lti_1p3_config.get_lti_consumer(
+            resolved_placement(self.reusable_configuration, weight=7, display_name='Published label'),
+        )
+
+        lineitem = LtiAgsLineItem.objects.get()
+        self.assertEqual(lineitem.score_maximum, 7)
+        self.assertEqual(lineitem.label, 'Published label')
+
+    def test_a_preview_build_reuses_an_existing_declarative_line_item(self):
+        """A preview build reads an existing row; only creation of a new one is withheld."""
+        self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
+        self.reusable_configuration.save()
+        existing = LtiAgsLineItem.objects.create(
+            lti_configuration=self.lti_1p3_config,
+            resource_id=str(self.lti_1p3_config.location),
+            resource_link_id=self.lti_1p3_config.location,
+            label='Existing label',
+            score_maximum=4.0,
+        )
+
+        self.lti_1p3_config.get_lti_consumer(
+            resolved_placement(self.reusable_configuration, weight=9, display_name='Draft label'),
+            seed_declarative_line_item=False,
+        )
+
+        self.assertEqual(LtiAgsLineItem.objects.count(), 1)
+        existing.refresh_from_db()
+        self.assertEqual(existing.label, 'Existing label')
+        self.assertEqual(existing.score_maximum, 4.0)
+
+    def test_the_declarative_lineitem_takes_the_published_dates(self):
+        """
+        The shared LineItem is seeded from the published branch, never from the draft.
+
+        The dates are content values the allowlist does not carry; the draft's own dates
+        are what a Studio preview or an LMS staff preview would show.
+        """
+        self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
+        self.reusable_configuration.save()
+        published_start = datetime.now(timezone.utc)
+        published_due = published_start + timedelta(days=5)
+        published = make_xblock('lti_consumer', LtiConsumerXBlock, {
+            **self.xblock_attributes,
+            'start': published_start,
+            'due': published_due,
+        })
+        self._published_block_patch.return_value = published
+        self.xblock.start = published_start - timedelta(days=5)
+        self.xblock.due = published_start - timedelta(days=1)
+
+        self.lti_1p3_config.get_lti_consumer(resolved_placement(self.reusable_configuration))
+
+        lineitem = LtiAgsLineItem.objects.get()
+        self.assertEqual(lineitem.start_date_time, published_start)
+        self.assertEqual(lineitem.end_date_time, published_due)
+
+    def test_a_row_without_a_published_block_keeps_no_declarative_lineitem(self):
+        """A row with no published content seeds no shared LineItem; a later build can."""
+        self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
+        self.reusable_configuration.save()
+        self._published_block_patch.return_value = None
+
+        consumer = self.lti_1p3_config.get_lti_consumer(resolved_placement(self.reusable_configuration))
+
+        self.assertIsNotNone(consumer)
+        self.assertEqual(LtiAgsLineItem.objects.count(), 0)
+
+    @patch('lti_consumer.models.get_external_config_from_filter')
+    @patch('lti_consumer.models.external_multiple_launch_urls_enabled')
+    def test_an_external_preview_build_does_not_seed_the_declarative_line_item(
+        self, multiple_launch_urls_mock, filter_mock,
+    ):
+        """An external configuration's preview build withholds the shared LineItem too."""
+        multiple_launch_urls_mock.return_value = False
+        filter_mock.return_value = {
+            'lti_1p3_launch_url': LAUNCH_URL,
+            'lti_advantage_ags_mode': 'declarative',
+        }
+        self.xblock.weight = 3.0
+        self.xblock.display_name = 'Block display name'
+
+        self.lti_1p3_config_external.get_lti_consumer(
+            self.resolved_external(),
+            seed_declarative_line_item=False,
+        )
+
+        self.assertEqual(LtiAgsLineItem.objects.count(), 0)
 
     @patch('lti_consumer.models.get_external_config_from_filter')
     @patch('lti_consumer.models.external_multiple_launch_urls_enabled')

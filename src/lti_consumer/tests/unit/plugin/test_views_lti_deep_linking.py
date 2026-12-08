@@ -12,6 +12,7 @@ from rest_framework.test import APITransactionTestCase
 from opaque_keys.edx.keys import UsageKey
 
 from lti_consumer.data import Lti1p3LaunchData
+from lti_consumer.exceptions import MissingServiceRow
 from lti_consumer.lti_xblock import LtiConsumerXBlock
 from lti_consumer.models import LtiConfiguration, LtiDlContentItem
 from lti_consumer.resolver import resolve
@@ -52,10 +53,8 @@ class LtiDeepLinkingTestCase(TestBaseWithPatch, APITransactionTestCase):
     def setUp(self):
         super().setUp()
 
-        # The placement row carries service history; the block selects the registration.
         self.xblock = make_xblock('lti_consumer', LtiConsumerXBlock, {})
 
-        # The registration owns identity and every Deep Linking setting.
         self.configuration = make_reusable_configuration(
             lti_1p3_launch_url='http://tool.example/launch',
             lti_1p3_oidc_url='http://tool.example/oidc',
@@ -74,7 +73,6 @@ class LtiDeepLinkingTestCase(TestBaseWithPatch, APITransactionTestCase):
         self.configuration.lti_1p3_tool_public_key = self.public_key.decode()
         self.configuration.save()
 
-        # The published branch authors the selection at the placement's own location.
         self.published_block = make_published_block(
             self.lti_config.location,
             reusable_configuration_id=str(self.configuration.passport_id),
@@ -205,6 +203,19 @@ class LtiDeepLinkingResponseEndpointTestCase(LtiDeepLinkingTestCase):
                 'JWT': self._build_deep_linking_response()
             },
         )
+        self.assertEqual(response.status_code, 403)
+
+    def test_lti_deep_linking_without_a_published_block_is_denied(self):
+        """
+        A response callback with no published placement is a typed denial, never a
+        library or draft fallback.
+        """
+        with serve_published({}):
+            response = self.client.post(
+                self.url,
+                {'JWT': self._build_deep_linking_response()},
+            )
+
         self.assertEqual(response.status_code, 403)
 
     def test_lti_content_type_clears_old_entries(self):
@@ -505,6 +516,37 @@ class LtiDeepLinkingContentEndpointTestCase(LtiDeepLinkingTestCase):
         self.assertEqual(resp.status_code, 403)
 
     @patch('lti_consumer.plugin.views.has_block_access', return_value=True)
+    def test_no_published_block_is_denied_before_any_block_read(self, has_block_access_patcher):  # pylint: disable=unused-argument
+        """
+        A placement with no published block is denied before a block is loaded, so no
+        library or draft branch is read in its place.
+        """
+        with serve_published({}):
+            resp = self.client.get(self.url)
+
+        self.assertEqual(resp.status_code, 403)
+        self._load_block_as_user_patch.assert_not_called()
+        self._load_block_patch.assert_not_called()
+
+    @patch('lti_consumer.plugin.views.has_block_access', return_value=False)
+    @patch('lti_consumer.plugin.views.resolve')
+    def test_an_unusable_registration_reason_waits_for_authorization(
+        self, resolve_mock, has_block_access_patcher,  # pylint: disable=unused-argument
+    ):
+        """
+        An unauthorized caller is told only that no published placement exists, never why
+        the registration that is present cannot launch.
+        """
+        self.configuration.is_active = False
+        self.configuration.save()
+
+        resp = self.client.get(self.url)
+
+        self.assertEqual(resp.status_code, 403)
+        resolve_mock.assert_not_called()
+        self.assertNotContains(resp, 'reusable configuration', status_code=403)
+
+    @patch('lti_consumer.plugin.views.has_block_access', return_value=True)
     def test_no_dl_contents(self, has_block_access_patcher):  # pylint: disable=unused-argument
         """
         Test if throws 404 when there is no LTI-DL Contents.
@@ -527,6 +569,26 @@ class LtiDeepLinkingContentEndpointTestCase(LtiDeepLinkingTestCase):
         self.assertEqual(resp.status_code, 200)
         expected_title = '{} | Deep Linking Contents'.format(self.xblock.display_name)
         self.assertContains(resp, expected_title)
+
+    @patch('lti_consumer.plugin.views.has_block_access', return_value=True)
+    def test_a_missing_service_row_during_render_is_denied(self, has_block_access):  # pylint: disable=unused-argument
+        """
+        A placement row that cannot be read while rendering a content link is a typed
+        denial, not a server error.
+        """
+        LtiDlContentItem.objects.create(
+            lti_configuration=self.lti_config,
+            content_type=LtiDlContentItem.LTI_RESOURCE_LINK,
+            attributes={},
+        )
+
+        with patch(
+            'lti_consumer.api.get_placement_configuration_by_config_id',
+            side_effect=MissingServiceRow(),
+        ):
+            resp = self.client.get(self.url)
+
+        self.assertEqual(resp.status_code, 403)
 
     @ddt.data(
         {'url': 'https://example.com'},
@@ -696,7 +758,8 @@ class LtiDeepLinkingContentEndpointTestCase(LtiDeepLinkingTestCase):
     @patch('lti_consumer.plugin.views.has_block_access', return_value=True)
     def test_dl_content_multiple_lti_resource_links(self, has_block_access):  # pylint: disable=unused-argument
         """
-        Test if multiple `ltiResourceLink` content types are successfully rendered.
+        Test if multiple `ltiResourceLink` content types are successfully rendered, from
+        one published resolution of the placement.
         """
         content_items = []
         for _ in range(3):
@@ -708,12 +771,18 @@ class LtiDeepLinkingContentEndpointTestCase(LtiDeepLinkingTestCase):
                 )
             )
 
-        resp = self.client.get(self.url)
+        with patch('lti_consumer.plugin.views.resolve', wraps=resolve) as resolve_mock, \
+                patch('lti_consumer.api.resolve_published_placement') as published_placement_mock:
+            resp = self.client.get(self.url)
+
         self.assertEqual(resp.status_code, 200)
+        resolve_mock.assert_called_once_with(self.published_block)
+        published_placement_mock.assert_not_called()
 
         # Check that there's three LTI Resource links presented with the correct launch_data_key query parameter and the
         # correct deep_linking_content_item_id parameter in the launch_data.
         lti_message_hints = re.findall('lti_message_hint=(\\w*)', str(resp.content))
+        self.assertEqual(len(lti_message_hints), 3)
 
         for lti_message_hint in lti_message_hints:
             self.assertContains(

@@ -56,7 +56,6 @@ class PublishGradeOnScoreUpdateTest(TestCase):
         self._block_mock.is_past_due.return_value = False
         self._block_mock.max_score.return_value = 1.0
 
-        # The publish path reads one published resolution; the resolver owns its checks.
         self.resolved = ResolvedPlacement(
             configuration=None,
             version=LtiConfiguration.LTI_1P3,

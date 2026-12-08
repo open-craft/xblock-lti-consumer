@@ -25,7 +25,12 @@ from lti_consumer.data import Lti1p3LaunchData
 from lti_consumer.lti_1p1.consumer import LtiConsumer1p1
 from lti_consumer.exceptions import LtiError
 from lti_consumer.lti_1p3.tests.utils import create_jwt
-from lti_consumer.lti_xblock import LtiConsumerXBlock, parse_handler_suffix, valid_config_type_values
+from lti_consumer.lti_xblock import (
+    LTI_1P3_LAUNCH_UNAVAILABLE,
+    LtiConsumerXBlock,
+    parse_handler_suffix,
+    valid_config_type_values,
+)
 from lti_consumer.resolver import resolve
 from lti_consumer.models import LtiConfiguration, ReusableLtiConfiguration
 from lti_consumer.tests import test_utils
@@ -118,6 +123,14 @@ class TestLtiConsumerXBlock(TestBaseWithPatch):
         compat_patcher = patch("lti_consumer.lti_xblock.compat")
         self.addCleanup(compat_patcher.stop)
         self.compat = compat_patcher.start()
+        # The published branch serves the same authored launch inputs by default, so a
+        # rendered block is launchable unless a test says the branches differ.
+        self.compat.load_published_xblock.side_effect = lambda usage_key: self.xblock
+
+        published_patcher = patch('lti_consumer.plugin.compat.load_published_xblock')
+        self.addCleanup(published_patcher.stop)
+        self._published_block_patch = published_patcher.start()
+        self._published_block_patch.return_value = self.xblock
         course = Mock(name="course")
         course.display_name_with_default = "course_display_name"
         course.display_org_with_default = "course_display_org"
@@ -1241,6 +1254,23 @@ class TestStudentView(TestLtiConsumerXBlock):
         self.assertNotIn(HTML_LAUNCH_MODAL_BUTTON, fragment.content)
         self.assertNotIn(HTML_IFRAME, fragment.content)
 
+    def test_an_unsupported_stored_launch_target_renders_the_registration_control(self):
+        """
+        A persisted override value the field's values cannot render inherits instead.
+
+        Rendering no launch control at all would hide a working tool from learners.
+        """
+        field_data = self.xblock._field_data  # pylint: disable=protected-access
+        field_data._kvs.set(  # pylint: disable=protected-access
+            field_data._key(self.xblock, 'placement_overrides'),  # pylint: disable=protected-access
+            {'launch_target': 'popup'},
+        )
+
+        fragment = self.xblock.student_view({})
+
+        self.assertIn(HTML_IFRAME, fragment.content)
+        self.assertNotIn(HTML_LAUNCH_MODAL_BUTTON, fragment.content)
+
     def test_launch_url_comes_from_the_registration(self):
         """
         The LTI 1.1 launch URL a learner sees is the registration's, not the block's field.
@@ -1285,9 +1315,13 @@ class TestStudentView(TestLtiConsumerXBlock):
         The PII policy is not an allowlisted setting: a placement override cannot widen or
         narrow what the block shares, and the course gate still decides.
         """
-        self.xblock.ask_to_send_email = True
-        self.xblock.ask_to_send_username = False
-        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1)
+        self.xblock.ask_to_send_email = False
+        self.xblock.ask_to_send_username = True
+        self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P1,
+            pii_share_email=True,
+            pii_share_username=False,
+        )
         self.xblock.placement_overrides = {'ask_to_send_email': False, 'ask_to_send_username': True}
         self.xblock.save()
 
@@ -1328,6 +1362,78 @@ class TestExternalPresentation(TestLtiConsumerXBlock):
             version=LtiConfiguration.LTI_1P1,
             config_store=LtiConfiguration.CONFIG_EXTERNAL,
             external_id='test:external',
+        )
+
+    def test_a_provider_that_omits_its_version_uses_the_placement_row_version(self):
+        """
+        Dispatch and the built tool agree on the provider version's historical fallback.
+
+        A provider that omits its version leaves the stored placement version as the single
+        source, so the rendered launch control is the one the consumer actually serves.
+        """
+        externals = {key: value for key, value in self.externals.items() if key != 'version'}
+
+        with patch(
+            'lti_consumer.lti_xblock.get_external_config_from_filter',
+            return_value=externals,
+        ), patch(
+            'lti_consumer.models.get_external_config_from_filter',
+            return_value=externals,
+        ):
+            snapshot = self.xblock._get_branch_snapshot()  # pylint: disable=protected-access
+            one_one = self.xblock._get_branch_snapshot(expected_version='lti_1p1')  # pylint: disable=protected-access
+            context = self.xblock._get_context_for_template(snapshot)  # pylint: disable=protected-access
+
+        self.assertIsNotNone(one_one)
+        self.assertEqual(snapshot.resolved.version, LtiConfiguration.LTI_1P1)
+        self.assertIsInstance(snapshot.consumer, LtiConsumer1p1)
+        self.assertEqual(snapshot.consumer.lti_launch_url, 'http://external.example/launch')
+        self.assertEqual(context['lti_version'], LtiConfiguration.LTI_1P1)
+        self.assertEqual(context['launch_url'], 'http://external.example/launch')
+
+    def test_a_row_without_an_external_id_renders_a_denial_without_the_provider(self):
+        """A missing provider ID is a typed denial; the provider filter is never called."""
+        placement = LtiConfiguration.objects.get(location=self.xblock.scope_ids.usage_id)
+        placement.external_id = None
+        placement.save()
+
+        with patch('lti_consumer.models.get_external_config_from_filter') as provider:
+            fragment = self.xblock.student_view({})
+
+        self.assertIn('There was an error while launching the LTI tool', fragment.content)
+        provider.assert_not_called()
+
+    def test_an_external_provider_with_an_unsupported_version_renders_a_denial(self):
+        """An unsupported provider version is a typed denial, never a crash."""
+        externals = dict(self.externals, version='lti_2p0')
+
+        with patch(
+            'lti_consumer.lti_xblock.get_external_config_from_filter',
+            return_value=externals,
+        ), patch(
+            'lti_consumer.models.get_external_config_from_filter',
+            return_value=externals,
+        ):
+            fragment = self.xblock.student_view({})
+
+        self.assertIn('There was an error while launching the LTI tool', fragment.content)
+
+    def test_an_external_placement_keeps_the_block_pii_fields(self):
+        """External mode is the only mode that authors its PII selections on the block."""
+        self.xblock.ask_to_send_username = True
+        self.xblock.ask_to_send_full_name = False
+        self.xblock.ask_to_send_email = True
+
+        resolved = resolve(self.xblock)
+        self.assertTrue(resolved.external)
+        self.assertEqual(
+            self.xblock._get_pii_sharing_selections(resolved),  # pylint: disable=protected-access
+            (True, False, True),
+        )
+        # An authoring surface resolves the branch itself and must agree.
+        self.assertEqual(
+            self.xblock._get_pii_sharing_selections(),  # pylint: disable=protected-access
+            (True, False, True),
         )
 
     def test_external_presentation_renders_the_block_fields(self):
@@ -1413,14 +1519,19 @@ class TestLaunchDenialHandling(TestLtiConsumerXBlock):
         The runtime read used to create the row; now the publishing path owns it and the
         read reports its absence.
         """
-        before = ReusableLtiConfiguration.objects.count()
-        self.xblock.reusable_configuration_id = ''
+        configuration = make_reusable_configuration(
+            version=ReusableLtiConfiguration.LTI_1P1,
+            **make_registration_fields(),
+        )
+        self.xblock.reusable_configuration_id = str(configuration.passport_id)
         self.xblock.save()
+        LtiConfiguration.objects.filter(location=self.xblock.scope_ids.usage_id).delete()
 
         response = self.xblock.lti_launch_handler(make_request('', 'GET'))
 
         self.assertEqual(response.status_code, 403)
-        self.assertEqual(ReusableLtiConfiguration.objects.count(), before)
+        self.assertIn('no service row', response.text)
+        self.assertTrue(ReusableLtiConfiguration.objects.filter(pk=configuration.pk).exists())
         self.assertFalse(LtiConfiguration.objects.filter(location=self.xblock.scope_ids.usage_id).exists())
 
     def test_the_lti_1p1_launch_handler_denies_an_unbound_placement(self):
@@ -1581,6 +1692,156 @@ class TestLaunchDenialHandling(TestLtiConsumerXBlock):
             response = self.xblock.result_service_handler(make_request('', 'GET'))
 
         self.assertEqual(response.status_code, 404)
+
+
+class TestPublishedBranchConsistency(TestLtiConsumerXBlock):
+    """
+    A branch whose authored launch inputs differ from the published branch cannot launch.
+
+    The public LTI 1.3 launch callback and every placement-addressed service callback
+    resolve the published branch only, so a preview of a draft that differs from it would
+    start a launch the callback does not serve. Such a branch is refused early, before any
+    launch data is cached or any message hint is issued.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.xblock.lti_version = 'lti_1p3'
+        self.xblock.save()
+        self.placement, self.configuration = self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P3,
+            lti_1p3_client_id='draft-client-id',
+            grade_weight=4,
+        )
+        self.xblock.runtime.service.return_value = None
+
+    def serve_published(self, **fields):
+        """Serve a published branch that copies this branch's authored inputs, then fields."""
+        published = make_xblock('lti_consumer', LtiConsumerXBlock, {})
+        for name in ('config_type', 'reusable_configuration_id', 'placement_overrides'):
+            setattr(published, name, getattr(self.xblock, name))
+        for name, value in fields.items():
+            setattr(published, name, value)
+        self.compat.load_published_xblock.side_effect = lambda usage_key: published
+        self._published_block_patch.return_value = published
+        return published
+
+    def test_a_draft_with_a_distinct_selection_cannot_start_a_launch(self):
+        """
+        A distinct draft selection is refused, visibly, before any launch is prepared.
+
+        Distinct selection is the whole difference: the draft selects its own registration
+        while the published branch selects another, so the callback would serve the other.
+        """
+        other = make_reusable_configuration(
+            version=ReusableLtiConfiguration.LTI_1P3,
+            **make_registration_fields(),
+        )
+        self.serve_published(reusable_configuration_id=str(other.passport_id))
+
+        with patch.object(LtiConsumerXBlock, 'get_lti_1p3_launch_data') as launch_data, \
+                patch('lti_consumer.api.get_lti_1p3_launch_info') as launch_info:
+            fragment = self.xblock.author_view({})
+
+        self.assertIn(LTI_1P3_LAUNCH_UNAVAILABLE, fragment.content)
+        # No preflight URL, so no deep linking or OIDC launch is initiated or cached.
+        launch_data.assert_not_called()
+        launch_info.assert_not_called()
+        # The author still sees the tool registration information of this branch.
+        self.assertIn('draft-client-id', fragment.content)
+
+    def test_a_draft_with_a_distinct_override_map_cannot_start_a_launch(self):
+        """An override difference alone is enough: the callback would use the published map."""
+        self.serve_published(placement_overrides={'display_name': 'Published name'})
+        self.xblock.placement_overrides = {'display_name': 'Draft name'}
+        self.xblock.save()
+
+        with override_settings(SERVICE_VARIANT='lms'), \
+                patch.object(LtiConsumerXBlock, 'get_lti_1p3_launch_data') as launch_data:
+            fragment = self.xblock.student_view({})
+
+        self.assertIn(LTI_1P3_LAUNCH_UNAVAILABLE, fragment.content)
+        self.assertNotIn(HTML_IFRAME, fragment.content)
+        launch_data.assert_not_called()
+
+    def test_a_matching_published_branch_keeps_the_author_launch_information(self):
+        """The same authored inputs resolve the same placement, so the launch stays."""
+        self.serve_published()
+
+        with patch.object(LtiConsumerXBlock, 'get_lti_1p3_launch_data', return_value=None), \
+                patch('lti_consumer.api.get_lti_1p3_launch_info', return_value={}) as launch_info:
+            fragment = self.xblock.author_view({})
+
+        self.assertNotIn(LTI_1P3_LAUNCH_UNAVAILABLE, fragment.content)
+        launch_info.assert_called_once()
+
+    def test_a_diverged_draft_preview_does_not_seed_the_declarative_line_item(self):
+        """The preview build withholds the shared LineItem; a served branch may seed it."""
+        other = make_reusable_configuration(
+            version=ReusableLtiConfiguration.LTI_1P3,
+            **make_registration_fields(),
+        )
+        self.serve_published(reusable_configuration_id=str(other.passport_id))
+
+        with patch.object(LtiConfiguration, 'get_lti_consumer', autospec=True, return_value=Mock()) as build:
+            preview = self.xblock._get_branch_snapshot()  # pylint: disable=protected-access
+
+        self.assertFalse(preview.serves_published)
+        self.assertFalse(build.call_args.kwargs['seed_declarative_line_item'])
+
+        self.serve_published()
+
+        with patch.object(LtiConfiguration, 'get_lti_consumer', autospec=True, return_value=Mock()) as build:
+            served = self.xblock._get_branch_snapshot()  # pylint: disable=protected-access
+
+        self.assertTrue(served.serves_published)
+        self.assertTrue(build.call_args.kwargs['seed_declarative_line_item'])
+
+    def test_an_inert_authored_field_does_not_block_a_reusable_launch(self):
+        """Only the selection and override map decide; block mode and settings are inert."""
+        published = self.serve_published()
+        published.config_type = 'database'
+        published.display_name = 'Published content name'
+        self.xblock.display_name = 'Draft content name'
+
+        with patch.object(LtiConsumerXBlock, 'get_lti_1p3_launch_data', return_value=None), \
+                patch('lti_consumer.api.get_lti_1p3_launch_info', return_value={}) as launch_info:
+            fragment = self.xblock.author_view({})
+
+        self.assertNotIn(LTI_1P3_LAUNCH_UNAVAILABLE, fragment.content)
+        launch_info.assert_called_once()
+
+    def test_a_reusable_render_resolves_only_the_caller_branch(self):
+        """The published comparison reads authored inputs and never resolves a second time."""
+        self.serve_published()
+
+        with patch('lti_consumer.resolver.resolve', wraps=resolve) as resolver, \
+                patch.object(LtiConsumerXBlock, 'get_lti_1p3_launch_data', return_value=None), \
+                patch('lti_consumer.api.get_lti_1p3_launch_info', return_value={}):
+            self.xblock.author_view({})
+
+        self.assertEqual(resolver.call_count, 1)
+
+    def test_a_malformed_stored_override_does_not_crash_a_render(self):
+        """
+        A map stored before validation existed is filtered on read, so the render resolves.
+
+        The unusable entry inherits the registration default; the usable one stays exactly
+        as stored.
+        """
+        field_data = self.xblock._field_data  # pylint: disable=protected-access
+        field_data._kvs.set(  # pylint: disable=protected-access
+            field_data._key(self.xblock, 'placement_overrides'),  # pylint: disable=protected-access
+            {'weight': 'heavy', 'display_name': 'Kept name'},
+        )
+        self.serve_published()
+
+        with patch.object(LtiConsumerXBlock, 'get_lti_1p3_launch_data', return_value=None), \
+                patch('lti_consumer.api.get_lti_1p3_content_url', return_value='lti_1p3_content_url'):
+            context = self.xblock._get_context_for_template()  # pylint: disable=protected-access
+
+        self.assertEqual(context['display_name'], 'Kept name')
+        self.assertEqual(context['weight'], 4)
 
 
 @ddt.ddt
@@ -1791,9 +2052,17 @@ class TestLtiLaunchHandler(TestLtiConsumerXBlock):
         """
         self.xblock.get_pii_sharing_enabled = Mock(return_value=pii_sharing_enabled)
 
-        self.xblock.ask_to_send_username = ask_to_send_username
-        self.xblock.ask_to_send_full_name = ask_to_send_full_name
-        self.xblock.ask_to_send_email = ask_to_send_email
+        # The registration owns the PII selections a launch shares; the block's legacy
+        # fields are set to the opposite and must never be sent.
+        self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P1,
+            pii_share_username=ask_to_send_username,
+            pii_share_full_name=ask_to_send_full_name,
+            pii_share_email=ask_to_send_email,
+        )
+        self.xblock.ask_to_send_username = not ask_to_send_username
+        self.xblock.ask_to_send_full_name = not ask_to_send_full_name
+        self.xblock.ask_to_send_email = not ask_to_send_email
 
         request = make_request('', 'GET')
         self.xblock.lti_launch_handler(request)
@@ -1811,6 +2080,45 @@ class TestLtiLaunchHandler(TestLtiConsumerXBlock):
         )
 
         self.mock_lti_consumer.set_user_data.assert_called_with(FAKE_USER_ID, 'Student,Learner', **set_user_data_kwargs)
+
+    @patch('lti_consumer.lti_xblock.LtiConsumerXBlock.anonymous_user_id', PropertyMock(return_value=FAKE_USER_ID))
+    def test_a_registration_selection_cannot_bypass_the_course_flag(self):
+        """Registration-owned selections never widen course authorization."""
+        self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P1,
+            pii_share_username=True,
+            pii_share_full_name=True,
+            pii_share_email=True,
+        )
+
+        with patch('lti_consumer.api.get_lti_pii_sharing_state_for_course', return_value=False):
+            self.xblock.lti_launch_handler(make_request('', 'GET'))
+
+        self.mock_lti_consumer.set_user_data.assert_called_with(
+            FAKE_USER_ID,
+            'Student,Learner',
+            result_sourcedid=self.xblock.lis_result_sourcedid,
+            person_sourcedid=None,
+            person_name_full=None,
+            person_contact_email_primary=None,
+        )
+
+    @patch('lti_consumer.lti_xblock.LtiConsumerXBlock.anonymous_user_id', PropertyMock(return_value=FAKE_USER_ID))
+    def test_the_course_flag_allows_a_registration_selection_to_be_shared(self):
+        """An enabled course flag lets the registration's selection reach the tool."""
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, pii_share_email=True)
+
+        with patch('lti_consumer.api.get_lti_pii_sharing_state_for_course', return_value=True):
+            self.xblock.lti_launch_handler(make_request('', 'GET'))
+
+        self.mock_lti_consumer.set_user_data.assert_called_with(
+            FAKE_USER_ID,
+            'Student,Learner',
+            result_sourcedid=self.xblock.lis_result_sourcedid,
+            person_sourcedid=None,
+            person_name_full=None,
+            person_contact_email_primary='abc@example.com',
+        )
 
 
 class TestOutcomeServiceHandler(TestLtiConsumerXBlock):
@@ -2647,16 +2955,24 @@ class TestGetContext(TestLtiConsumerXBlock):
         Otherwise, they should always be False.
         """
         self.xblock.get_pii_sharing_enabled = Mock(return_value=pii_sharing_enabled)
-        self.xblock.ask_to_send_username = ask_to_send_username
-        self.xblock.ask_to_send_full_name = ask_to_send_full_name
-        self.xblock.ask_to_send_email = ask_to_send_email
+        # The registration owns the PII selections; the block's legacy fields are set to
+        # the opposite and must never be rendered.
+        self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P1,
+            pii_share_username=ask_to_send_username,
+            pii_share_full_name=ask_to_send_full_name,
+            pii_share_email=ask_to_send_email,
+        )
+        self.xblock.ask_to_send_username = not ask_to_send_username
+        self.xblock.ask_to_send_full_name = not ask_to_send_full_name
+        self.xblock.ask_to_send_email = not ask_to_send_email
 
         context = self.xblock._get_context_for_template()  # pylint: disable=protected-access
 
         if pii_sharing_enabled:
-            self.assertEqual(context['ask_to_send_username'], self.xblock.ask_to_send_username)
-            self.assertEqual(context['ask_to_send_full_name'], self.xblock.ask_to_send_full_name)
-            self.assertEqual(context['ask_to_send_email'], self.xblock.ask_to_send_email)
+            self.assertEqual(context['ask_to_send_username'], ask_to_send_username)
+            self.assertEqual(context['ask_to_send_full_name'], ask_to_send_full_name)
+            self.assertEqual(context['ask_to_send_email'], ask_to_send_email)
         else:
             self.assertEqual(context['ask_to_send_username'], False)
             self.assertEqual(context['ask_to_send_full_name'], False)
@@ -2761,6 +3077,12 @@ class TestLtiConsumer1p3XBlock(TestCase):
         self._load_block_patch = load_block_patcher.start()
         self._load_block_patch.return_value = self.xblock
 
+        # The published branch serves the same authored launch inputs by default.
+        published_patcher = patch('lti_consumer.plugin.compat.load_published_xblock')
+        self.addCleanup(published_patcher.stop)
+        self._published_block_patch = published_patcher.start()
+        self._published_block_patch.return_value = self.xblock
+
         # Runtime identity is an explicit, selected registration plus its service row.
         self.placement, self.configuration = make_bound_placement(
             self.xblock,
@@ -2849,9 +3171,18 @@ class TestLtiConsumer1p3XBlock(TestCase):
 
         self.xblock.runtime.service(self, 'user').get_current_user = Mock(return_value=fake_user)
         self.xblock.runtime.service(self, 'user').get_external_user_id = Mock(return_value="external_user_id")
-        self.xblock.ask_to_send_username = ask_to_send_username
-        self.xblock.ask_to_send_full_name = ask_to_send_full_name
-        self.xblock.ask_to_send_email = ask_to_send_email
+        # The registration owns the PII selections; the block's legacy fields are set to
+        # the opposite and must never reach the launch data.
+        make_bound_placement(
+            self.xblock,
+            version=ReusableLtiConfiguration.LTI_1P3,
+            pii_share_username=ask_to_send_username,
+            pii_share_full_name=ask_to_send_full_name,
+            pii_share_email=ask_to_send_email,
+        )
+        self.xblock.ask_to_send_username = not ask_to_send_username
+        self.xblock.ask_to_send_full_name = not ask_to_send_full_name
+        self.xblock.ask_to_send_email = not ask_to_send_email
 
         # Mock out get_context_title to avoid calling into the compatability layer.
         self.xblock.get_context_title = Mock(return_value="context_title")
@@ -3454,6 +3785,8 @@ class TestLti1p3AccessTokenEndpoint(TestLtiConsumerXBlock):
         self.xblock.external_config = 'test:external'
         placement = LtiConfiguration.objects.get(location=self.xblock.scope_ids.usage_id)
         placement.reusable_configuration = None
+        placement.config_store = LtiConfiguration.CONFIG_EXTERNAL
+        placement.external_id = 'test:external'
         placement.save()
 
         with patch(
@@ -3675,7 +4008,6 @@ class TestLti1p3AccessTokenJWK(TestBaseWithPatch):
         self.assertJSONEqual(response.content, {'error': 'invalid_client'})
 
 
-@ddt.ddt
 class TestGetPiiSharingEnabled(TestLtiConsumerXBlock):
     """
     Unit tests for LtiConsumerXBlock.get_pii_sharing_enabled.
@@ -3683,37 +4015,101 @@ class TestGetPiiSharingEnabled(TestLtiConsumerXBlock):
     def test_no_service(self):
         self.assertTrue(self.xblock.get_pii_sharing_enabled())
 
-    @ddt.data(True, False)
-    def test_lti_access_to_learners_editable(self, lti_access_to_learners_editable):
+    def test_a_placement_with_no_usable_registration_shares_nothing(self):
         """
-        Test that the get_pii_sharing_enabled method returns the value of calling the lti_access_to_learners_editable
-        method of the LTI configuration service, so long as as the configuration service is available and defined.
-        """
-        self.xblock.runtime.service.return_value = get_mock_lti_configuration(
-            editable=lti_access_to_learners_editable
-        )
-        self.assertEqual(self.xblock.get_pii_sharing_enabled(), lti_access_to_learners_editable)
+        A placement that resolves no registration never unlocks the course PII gate.
 
-    @ddt.idata(product([True, False], [True, False], [True, False]))
-    @ddt.unpack
-    def test_lti_access_to_learners_editable_args(self, ask_to_send_username, ask_to_send_full_name, ask_to_send_email):
-        """
-        Test that the lti_access_to_learners_editable_mock method of the LTI configuration service is called with the
-        the correct arguments.
+        The block's own legacy PII fields cannot stand in for a missing registration.
         """
         lti_configuration = Mock()
         lti_configuration.configuration = Mock()
         lti_access_to_learners_editable_mock = Mock()
         lti_configuration.configuration.lti_access_to_learners_editable = lti_access_to_learners_editable_mock
         self.xblock.runtime.service.return_value = lti_configuration
-
-        self.xblock.ask_to_send_username = ask_to_send_username
-        self.xblock.ask_to_send_full_name = ask_to_send_full_name
-        self.xblock.ask_to_send_email = ask_to_send_email
+        self.xblock.ask_to_send_username = True
+        self.xblock.ask_to_send_full_name = True
+        self.xblock.ask_to_send_email = True
 
         self.xblock.get_pii_sharing_enabled()
 
         lti_access_to_learners_editable_mock.assert_called_once_with(
             self.xblock.scope_ids.usage_id.context_key,
-            ask_to_send_username or ask_to_send_full_name or ask_to_send_email,
+            False,
         )
+
+    def test_a_reusable_placement_reads_the_course_flag_without_the_service(self):
+        """
+        The registration's selections are not the course gate and the gate never writes.
+
+        The historical service method grandfathers a placement that already shares PII by
+        enabling the course flag, so a registration-owned selection must never reach it.
+        """
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, pii_share_email=True)
+        service = get_mock_lti_configuration(editable=True)
+        self.xblock.runtime.service.return_value = service
+
+        with patch('lti_consumer.api.get_lti_pii_sharing_state_for_course', return_value=False) as gate:
+            self.assertFalse(self.xblock.get_pii_sharing_enabled())
+
+        gate.assert_called_once_with(self.xblock.scope_ids.usage_id.context_key)
+        service.configuration.lti_access_to_learners_editable.assert_not_called()
+
+    def test_a_reusable_placement_honours_the_course_flag_without_a_service(self):
+        """A runtime without the configuration service still honours the course flag."""
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, pii_share_email=True)
+        self.xblock.runtime.service.return_value = None
+
+        with patch('lti_consumer.api.get_lti_pii_sharing_state_for_course', return_value=True):
+            self.assertTrue(self.xblock.get_pii_sharing_enabled())
+
+        with patch('lti_consumer.api.get_lti_pii_sharing_state_for_course', return_value=False):
+            self.assertFalse(self.xblock.get_pii_sharing_enabled())
+
+    def test_an_external_placement_keeps_the_service_gate(self):
+        """External mode keeps the block's fields and the historical service gate."""
+        self.xblock.config_type = 'external'
+        self.xblock.external_config = 'test:external'
+        self.xblock.ask_to_send_email = True
+        service = get_mock_lti_configuration(editable=False)
+        self.xblock.runtime.service.return_value = service
+
+        self.assertFalse(self.xblock.get_pii_sharing_enabled())
+
+        service.configuration.lti_access_to_learners_editable.assert_called_once_with(
+            self.xblock.scope_ids.usage_id.context_key,
+            True,
+        )
+
+    def test_the_launch_data_withholds_registration_pii_until_the_course_allows_it(self):
+        """The outgoing 1.3 user data needs both the course flag and the selection."""
+        self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P3,
+            pii_share_username=True,
+            pii_share_full_name=True,
+            pii_share_email=True,
+        )
+        fake_user = Mock()
+        fake_user.emails = ['abc@example.com']
+        fake_user.full_name = 'fáke fǔll ñamë'
+        fake_user.opt_attrs = {
+            'edx-platform.user_id': 1,
+            'edx-platform.user_role': 'student',
+            'edx-platform.is_authenticated': True,
+            'edx-platform.username': 'fake',
+        }
+        self.xblock.runtime.service(self, 'user').get_current_user = Mock(return_value=fake_user)
+        self.xblock.get_context_title = Mock(return_value='context_title')
+
+        with patch('lti_consumer.api.get_lti_pii_sharing_state_for_course', return_value=False):
+            denied = self.xblock.get_lti_1p3_launch_data()
+
+        self.assertIsNone(denied.email)
+        self.assertIsNone(denied.preferred_username)
+        self.assertIsNone(denied.name)
+
+        with patch('lti_consumer.api.get_lti_pii_sharing_state_for_course', return_value=True):
+            allowed = self.xblock.get_lti_1p3_launch_data()
+
+        self.assertEqual(allowed.email, 'abc@example.com')
+        self.assertEqual(allowed.preferred_username, 'fake')
+        self.assertEqual(allowed.name, 'fáke fǔll ñamë')

@@ -53,9 +53,6 @@ class Lti1p3ApiAuthentication(authentication.BaseAuthentication):
         # Retrieve LTI configuration or fail if it doesn't exist
         try:
             lti_configuration = LtiConfiguration.objects.get(pk=lti_config_id)
-            # A service callback authenticates against the published branch only. An
-            # already-issued token stays verifiable after deactivation; only new launches
-            # and new access tokens require an active registration.
             resolved = resolve_published(lti_configuration.location, require_active=False)
             lti_consumer = lti_configuration.get_lti_consumer(resolved)
         except Exception as err:

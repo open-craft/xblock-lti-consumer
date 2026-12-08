@@ -42,6 +42,7 @@ from lti_consumer.resolver import (
     binding_status,
     resolve,
     resolve_published,
+    resolve_published_binding,
 )
 from lti_consumer.tests.test_utils import generate_scope_ids, make_reusable_configuration
 
@@ -554,6 +555,70 @@ class ResolvePublishedPlacementTests(TestCase):
             resolve_published(block.scope_ids.usage_id, require_active=False)
 
         self.assertIs(raised.exception.reason, ResolutionReason.INELIGIBLE)
+
+    def test_a_keyset_binding_does_not_need_a_launch_url(self):
+        """A keyset read needs the published selection and identity, not a launch URL."""
+        registration = registration_1p3(lti_1p3_launch_url='')
+        block = make_block(reusable_configuration_id=str(registration.passport_id))
+
+        with patch('lti_consumer.resolver.compat.load_published_xblock', return_value=block):
+            with self.assertRaises(UnresolvedRegistration) as raised:
+                resolve_published(block.scope_ids.usage_id)
+            self.assertIs(raised.exception.reason, ResolutionReason.INCOMPLETE)
+
+            binding = resolve_published_binding(block.scope_ids.usage_id)
+
+        self.assertEqual(binding.configuration.passport_id, registration.passport_id)
+        self.assertEqual(binding.version, ReusableLtiConfiguration.LTI_1P3)
+        self.assertFalse(binding.external)
+
+    def test_a_keyset_binding_never_reads_the_placement_overrides(self):
+        """A keyset has no placement settings, so malformed overrides cannot hide it."""
+        registration = registration_1p3()
+        block = make_block(
+            reusable_configuration_id=str(registration.passport_id),
+            placement_overrides={'display_name': 'Placement name'},
+        )
+
+        with patch('lti_consumer.resolver.compat.load_published_xblock', return_value=block), \
+                patch('lti_consumer.resolver._placement_overrides') as overrides, \
+                patch('lti_consumer.resolver._merged_settings') as merged_settings:
+            binding = resolve_published_binding(block.scope_ids.usage_id)
+
+        overrides.assert_not_called()
+        merged_settings.assert_not_called()
+        self.assertEqual(binding.configuration.passport_id, registration.passport_id)
+
+    def test_a_keyset_binding_keeps_the_selection_and_coverage_checks(self):
+        """Only the launch-only checks and the active gate are skipped, never the binding."""
+        registration = registration_1p3(
+            context_type='course',
+            context_key=OTHER_COURSE_KEY,
+            is_active=False,
+        )
+        ineligible_block = make_block(reusable_configuration_id=str(registration.passport_id))
+        unbound_block = make_block()
+
+        with patch('lti_consumer.resolver.compat.load_published_xblock', return_value=ineligible_block), \
+                self.assertRaises(UnresolvedRegistration) as raised:
+            resolve_published_binding(ineligible_block.scope_ids.usage_id)
+
+        self.assertIs(raised.exception.reason, ResolutionReason.INELIGIBLE)
+
+        with patch('lti_consumer.resolver.compat.load_published_xblock', return_value=unbound_block), \
+                self.assertRaises(UnboundSelection):
+            resolve_published_binding(unbound_block.scope_ids.usage_id)
+
+    def test_a_keyset_binding_denies_a_missing_published_block(self):
+        """No published branch is a typed denial, never a library or draft substitute."""
+        block = make_block(reusable_configuration_id=str(registration_1p3().passport_id))
+
+        with patch('lti_consumer.resolver.compat.load_published_xblock', return_value=None), \
+                patch('lti_consumer.plugin.compat.load_enough_xblock') as draft_load:
+            with self.assertRaises(MissingPublishedBlock):
+                resolve_published_binding(block.scope_ids.usage_id)
+
+        draft_load.assert_not_called()
 
     def test_j9_missing_published_block_is_typed_and_never_falls_back_to_the_draft(self):
         draft_block = make_block(reusable_configuration_id=str(registration_1p3().passport_id))

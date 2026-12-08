@@ -126,7 +126,6 @@ class LtiNrpsTestCase(APITransactionTestCase, TestBaseWithPatch):  # noqa: F821
 
         self.xblock = make_xblock('lti_consumer', LtiConsumerXBlock, {})
 
-        # Runtime identity, tool key and the NRPS switch belong to the registration.
         # Intentionally using the same key for tool key to allow using signing
         # methods and make testing easier.
         self.configuration = make_reusable_configuration(
@@ -143,7 +142,6 @@ class LtiNrpsTestCase(APITransactionTestCase, TestBaseWithPatch):  # noqa: F821
             reusable_configuration=self.configuration,
         )
 
-        # The callback reads the published branch; only that boundary is stubbed.
         published_patcher = patch(
             'lti_consumer.resolver.compat.load_published_xblock',
             return_value=self.xblock,

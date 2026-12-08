@@ -8,8 +8,7 @@ return plaintext to allow easy testing/mocking.
 import json
 
 from django.core.exceptions import ValidationError
-from opaque_keys import InvalidKeyError
-from opaque_keys.edx.keys import CourseKey, UsageKey
+from opaque_keys.edx.keys import CourseKey
 
 from lti_consumer.lti_1p3.constants import LTI_1P3_ROLE_MAP
 
@@ -26,13 +25,6 @@ from .utils import (
     get_lti_1p3_context_types_claim,
     get_lti_deeplinking_content_url,
 )
-
-
-def _get_config_by_config_id(config_id):
-    """
-    Gets the LTI config by its UUID config ID
-    """
-    return LtiConfiguration.objects.get(config_id=config_id)
 
 
 def get_placement_configuration(block):
@@ -53,17 +45,9 @@ def get_placement_configuration(block):
 def get_placement_configuration_by_config_id(config_id):
     """Return the placement service row a callback addresses, without creating one."""
     try:
-        return _get_config_by_config_id(config_id)
+        return LtiConfiguration.objects.get(config_id=config_id)
     except (LtiConfiguration.DoesNotExist, ValidationError) as exc:
         raise MissingServiceRow() from exc
-
-
-def get_placement_configuration_by_usage_id(usage_id):
-    """Return the placement service row a callback addresses by block, without creating one."""
-    try:
-        return LtiConfiguration.objects.get(location=UsageKey.from_string(str(usage_id)))
-    except (LtiConfiguration.DoesNotExist, InvalidKeyError) as exc:
-        raise MissingServiceRow(usage_key=usage_id) from exc
 
 
 def resolve_published_placement(config_id):
@@ -153,7 +137,6 @@ def get_lti_1p3_launch_info(launch_data, resolved):
         client_id = external_config.get('lti_1p3_client_id')
         deployment_id = external_config.get('lti_1p3_deployment_id', "1")
     else:
-        # Identity comes from the resolved registration only.
         identity = resolved.configuration.get_runtime_identity()
         config_id = resolved.configuration.passport_id
         client_id = identity.client_id
@@ -251,8 +234,7 @@ def get_deep_linking_data(deep_linking_id, config_id):
     Only works with a single line item, this is a limitation in the
     current content presentation implementation.
     """
-    # Retrieve LTI Configuration
-    lti_config = _get_config_by_config_id(config_id)
+    lti_config = LtiConfiguration.objects.get(config_id=config_id)
     # Only filter DL content item from content item set in the same LTI configuration.
     # This avoids a malicious user to input a random LTI id and perform LTI DL
     # content launches outside the scope of its configuration.

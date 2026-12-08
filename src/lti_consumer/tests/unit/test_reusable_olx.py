@@ -113,7 +113,47 @@ class TestReusableOlx(SimpleTestCase):
         with self.assertRaises((TypeError, ValueError)):
             block.placement_overrides = overrides
 
-    @ddt.data("null", '{"button_text": null}', '["not-a-map"]')
+    @ddt.data(
+        {"weight": "heavy"},
+        {"has_score": "yes"},
+        {"inline_height": 1.5},
+        {"display_name": 3},
+        {"custom_parameters": ["not-a-parameter"]},
+        {"launch_target": "popup"},
+    )
+    def test_override_values_must_match_their_field_declaration(self, overrides):
+        """An allowlisted override must have the type, and declared value, of its block field."""
+        block = self.parse({})
+        with self.assertRaises(ValueError):
+            block.placement_overrides = overrides
+
+    def test_a_stored_override_map_drops_unusable_entries(self):
+        """
+        A map stored before validation existed is filtered on read, never raised on.
+
+        The unusable entry falls back to inheritance; the usable ones stay exactly stored.
+        """
+        field = LtiConsumerXBlock.placement_overrides
+
+        self.assertEqual(
+            field.from_json({
+                "weight": "heavy",
+                7: "not-a-string-key",
+                "custom_parameters": ["not-a-parameter"],
+                "launch_target": "popup",
+                "display_name": "Kept",
+                "has_score": False,
+            }),
+            {"display_name": "Kept", "has_score": False},
+        )
+
+    @ddt.data(None, [], "not-a-map", 3)
+    def test_a_stored_value_that_is_not_a_map_reads_as_empty(self, stored):
+        """A stored non-map cannot break a launch: it reads as no overrides at all."""
+        field = LtiConsumerXBlock.placement_overrides
+        self.assertEqual(field.from_json(stored), {})
+
+    @ddt.data("null", '{"button_text": null}', '["not-a-map"]', '{"launch_target": "popup"}')
     def test_invalid_overrides_rejected_on_import(self, serialized):
         """OLX cannot introduce null inheritance markers."""
         with self.assertRaises((TypeError, ValueError)):
@@ -128,7 +168,8 @@ class TestReusableOlx(SimpleTestCase):
         with self.assertRaises((TypeError, ValueError)):
             self.export(block)
 
-    @ddt.data({}, {"button_text": "", "has_score": False, "weight": 0, "custom_parameters": []})
+    @ddt.data({}, {"button_text": "", "has_score": False, "weight": 0, "custom_parameters": []},
+              {"launch_target": "modal"})
     def test_override_dictionary_round_trip(self, overrides):
         """Key absence inherits; explicit falsy values keep their keys and types."""
         block = self.parse({"reusable_configuration_id": REFERENCE})

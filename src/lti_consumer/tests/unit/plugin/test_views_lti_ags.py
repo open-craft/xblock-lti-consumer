@@ -35,9 +35,8 @@ class LtiAgsLineItemViewSetTestCase(APITransactionTestCase, TestBaseWithPatch):
         }
         self.xblock = make_xblock('lti_consumer', LtiConsumerXBlock, self.xblock_attributes)
 
-        # Runtime identity, tool key, AGS mode and grading defaults belong to the
-        # registration. Intentionally using the same key for tool key to allow using
-        # signing methods and make testing easier.
+        # Intentionally using the same key for tool key to allow using signing
+        # methods and make testing easier.
         self.configuration = make_reusable_configuration(
             lti_1p3_launch_url='http://tool.example/launch',
             lti_1p3_oidc_url='http://tool.example/oidc',
@@ -55,7 +54,6 @@ class LtiAgsLineItemViewSetTestCase(APITransactionTestCase, TestBaseWithPatch):
             reusable_configuration=self.configuration,
         )
 
-        # The callback reads the published branch; only that boundary is stubbed.
         published_patcher = patch(
             'lti_consumer.resolver.compat.load_published_xblock',
             return_value=self.xblock,
@@ -656,7 +654,6 @@ class LtiAgsViewSetScoresTests(LtiAgsLineItemViewSetTestCase):
         self._compat_mock.get_user_from_external_user_id.return_value = 'user_mock'
         self.xblock.set_user_module_score = Mock()
 
-        # The registration's effective policy accepts grades after the deadline.
         self.configuration.accept_grades_after_due_date = True
         self.configuration.save()
 

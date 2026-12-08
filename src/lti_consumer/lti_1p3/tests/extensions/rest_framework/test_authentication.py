@@ -52,7 +52,7 @@ class TestLtiAuthentication(TestCase):
             tool_key=RSA_KEY,
         )
 
-        # Create LTI Configuration bound to a published placement
+        # Create LTI Configuration
         self.location = UsageKey.from_string('block-v1:course+test+2020+type@problem+block@auth')
         self.registration = make_reusable_configuration(
             lti_1p3_launch_url='http://tool.example/launch',
@@ -62,7 +62,6 @@ class TestLtiAuthentication(TestCase):
             location=self.location,
         )
 
-        # A service callback authenticates against the published branch only.
         published_block = make_xblock('lti_consumer', LtiConsumerXBlock, {
             'reusable_configuration_id': str(self.registration.passport_id),
         })
