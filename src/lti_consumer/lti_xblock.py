@@ -1399,10 +1399,10 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             placement = get_placement_configuration(self)
         serves_published = resolved.version != 'lti_1p3' or self._published_branch_serves(resolved)
         return _BranchSnapshot(
-            placement,
-            resolved,
-            placement.get_lti_consumer(resolved, seed_declarative_line_item=serves_published),
-            serves_published,
+            placement=placement,
+            resolved=resolved,
+            consumer=placement.get_lti_consumer(resolved, seed_declarative_line_item=serves_published),
+            serves_published=serves_published,
         )
 
     def _published_branch_serves(self, resolved):
@@ -2117,12 +2117,12 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         """Return the (has_score, weight) this block serves, or (None, None) when it has none.
 
         It resolves settings only, so a gradebook read never looks up the service row,
-        builds a consumer or provisions AGS. An
-        explicit override decides on presence, not truthiness, so a placement that turns
-        grading off or sets a zero weight is graded exactly that way. An unusable reusable
-        placement has no authoritative grading settings and is reported ungraded instead of
-        falling back to the block's own fields. An external placement keeps the block's own
-        grading fields, which is the only mode that authors them.
+        builds a consumer or provisions AGS. An explicit override decides on presence, not
+        truthiness, so a placement that turns grading off or sets a zero weight is graded
+        exactly that way. An unusable reusable placement has no authoritative grading
+        settings and is reported ungraded instead of falling back to the block's own
+        fields. An external placement keeps the block's own grading fields, which is the
+        only mode that authors them.
         """
         # pylint: disable=import-outside-toplevel
         from lti_consumer.resolver import resolve
@@ -2347,7 +2347,7 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         return ''
 
     def _get_presentation_settings(self, resolved):
-        """Return the allowlisted presentation values this branch renders, in context order.
+        """Return the allowlisted presentation values this branch renders, keyed by field name.
 
         A reusable placement renders the registration's values with the placement's own
         explicit overrides applied, so an override that hides the tool, turns grading off,

@@ -44,12 +44,12 @@ from lti_consumer.exceptions import (
     MissingPublishedBlock,
     MissingServiceRow,
     PlacementResolutionError,
+    ReusableConfigurationUnavailable,
     ResolutionReason,
     UnboundSelection,
     UnresolvedRegistration,
     UnsupportedVersion,
 )
-from lti_consumer.exceptions import ReusableConfigurationUnavailable
 from lti_consumer.models import ReusableLtiConfiguration
 from lti_consumer.plugin import compat
 from lti_consumer.reusable_context import covers_course

@@ -233,10 +233,11 @@ def public_keyset_endpoint(
         version = None
         public_jwk = {}
         if usage_id:
-            binding = resolve_published_binding(UsageKey.from_string(usage_id))
+            usage_key = UsageKey.from_string(usage_id)
+            binding = resolve_published_binding(usage_key)
             if binding.external:
                 # An external configuration keeps its own identity source.
-                lti_config = LtiConfiguration.objects.get(location=UsageKey.from_string(usage_id))
+                lti_config = LtiConfiguration.objects.get(location=usage_key)
                 external_config = get_external_config_from_filter({}, lti_config.external_id)
                 if not external_config:
                     raise ExternalConfigurationNotFound("External LTI configuration not found")
@@ -547,13 +548,14 @@ def access_token_endpoint(  # pylint: disable=too-many-statements
         lti_consumer = None
         registration = None
         if usage_id:
+            usage_key = UsageKey.from_string(usage_id)
             try:
-                resolved = resolve_published(UsageKey.from_string(usage_id))
+                resolved = resolve_published(usage_key)
             except PlacementResolutionError as exc:
                 if exc.reason is ResolutionReason.INACTIVE:
                     return JsonResponse({"error": "inactive_configuration"}, status=HTTP_403_FORBIDDEN)
                 raise Http404 from exc
-            lti_config = LtiConfiguration.objects.get(location=UsageKey.from_string(usage_id))
+            lti_config = LtiConfiguration.objects.get(location=usage_key)
             if resolved.external:
                 # External configurations keep supplying their own identity.
                 version = lti_config.get_external_version()

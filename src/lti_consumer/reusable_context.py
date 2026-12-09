@@ -121,7 +121,7 @@ class CreationContextPolicy:
             self._resolve_organization(organization_key)
             return CreationContext(type='organization', key=organization_key)
 
-        course_key = self._normalize_course_key(raw_key)
+        course_key = _canonical_course_key(raw_key)
         if len(str(course_key)) > self._context_key_max_length():
             _invalid(_('The context key is too long.'), 'context.key')
         self._authorize_course_context(course_key)
@@ -153,7 +153,7 @@ class CreationContextPolicy:
 
         requested_course_key = None
         if course_key is not None:
-            requested_course_key = self._normalize_course_key(course_key, field='course_key')
+            requested_course_key = _canonical_course_key(course_key, field='course_key')
 
         if not self._is_global_staff():
             accessible_keys = self._accessible_course_keys()
@@ -196,7 +196,7 @@ class CreationContextPolicy:
         if not configuration.context_key:
             return False
         try:
-            course_key = self._normalize_course_key(configuration.context_key)
+            course_key = _canonical_course_key(configuration.context_key)
         except ReusableConfigurationError:
             return False
         if isinstance(course_key, CCXLocator) and not is_global_staff:
@@ -225,11 +225,6 @@ class CreationContextPolicy:
         if not isinstance(key, str) or not key.strip():
             _invalid(_('A context key is required for course and organization contexts.'), 'context.key')
         return context_type, key.strip()
-
-    @staticmethod
-    def _normalize_course_key(value, field='context.key'):
-        """Return a canonical CourseLocator, or raise an addressed error."""
-        return _canonical_course_key(value, field)
 
     @staticmethod
     def _normalize_organization_key(raw_key):
@@ -306,7 +301,7 @@ class CreationContextPolicy:
             keys = []
             for key in compat.get_studio_accessible_course_keys(self._actor):
                 try:
-                    keys.append(self._normalize_course_key(key))
+                    keys.append(_canonical_course_key(key))
                 except ReusableConfigurationError:
                     continue
             self._accessible_course_keys_cache = keys
