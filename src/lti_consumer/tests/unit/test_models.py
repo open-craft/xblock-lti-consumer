@@ -432,6 +432,32 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.assertEqual(lineitem.start_date_time, self.xblock.start)
         self.assertEqual(lineitem.end_date_time, self.xblock.due)
 
+    def test_a_long_registration_name_seeds_a_valid_lineitem_label(self):
+        """
+        A registration name longer than the LineItem column still launches.
+
+        The seeded label is bounded to the column limit; the registration name itself
+        stays exactly as authored.
+        """
+        label_max_length = LtiAgsLineItem._meta.get_field('label').max_length
+        long_name = 'Registration ' + ('x' * 200)
+        self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
+        self.reusable_configuration.display_name = long_name
+        self.reusable_configuration.save()
+        self.xblock.display_name = 'Block display name'
+        self.xblock.start = datetime.now(timezone.utc)
+        self.xblock.due = datetime.now(timezone.utc) + timedelta(days=2)
+
+        self.lti_1p3_config.get_lti_consumer(
+            resolved_placement(self.reusable_configuration, display_name=long_name),
+        )
+
+        lineitem = LtiAgsLineItem.objects.get()
+        self.assertEqual(lineitem.label, long_name[:label_max_length])
+        self.assertEqual(len(lineitem.label), label_max_length)
+        self.reusable_configuration.refresh_from_db()
+        self.assertEqual(self.reusable_configuration.display_name, long_name)
+
     def test_declarative_lineitem_keeps_a_falsy_resolved_value(self):
         """
         An explicit zero weight and blank display name are authoritative, not the block's.
@@ -622,6 +648,30 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
             'https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly',
             ags_claim.get('scope')
         )
+
+    @patch('lti_consumer.models.get_external_config_from_filter')
+    @patch('lti_consumer.models.external_multiple_launch_urls_enabled')
+    def test_a_long_block_name_seeds_a_valid_external_lineitem_label(
+        self, multiple_launch_urls_mock, filter_mock,
+    ):
+        """A long block display name is bounded for the external branch too."""
+        label_max_length = LtiAgsLineItem._meta.get_field('label').max_length
+        long_name = 'Block ' + ('y' * 200)
+        multiple_launch_urls_mock.return_value = False
+        filter_mock.return_value = {
+            'lti_1p3_launch_url': LAUNCH_URL,
+            'lti_advantage_ags_mode': 'declarative',
+        }
+        self.xblock.display_name = long_name
+        self.xblock.start = datetime.now(timezone.utc)
+        self.xblock.due = datetime.now(timezone.utc) + timedelta(days=2)
+
+        self.lti_1p3_config_external.get_lti_consumer(self.resolved_external())
+
+        lineitem = LtiAgsLineItem.objects.get()
+        self.assertEqual(lineitem.label, long_name[:label_max_length])
+        self.assertEqual(len(lineitem.label), label_max_length)
+        self.assertEqual(self.xblock.display_name, long_name)
 
     def test_lti_consumer_deep_linking_enabled(self):
         """

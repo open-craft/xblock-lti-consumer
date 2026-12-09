@@ -2196,6 +2196,22 @@ class TestOutcomeServiceHandler(TestLtiConsumerXBlock):
         self.assertEqual(response.status_code, 200)
         handle.assert_called_once()
 
+    def test_the_outcome_handler_denies_a_past_due_grade_under_the_registration_default(self):
+        """
+        The outcome path agrees with the result service: the inherited registration
+        default that disallows late grades rejects a past-due grade.
+        """
+        self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P1,
+            accept_grades_after_due_date=False,
+        )
+
+        with patch.object(LtiConsumerXBlock, 'is_past_due', return_value=True):
+            response = self.xblock.outcome_service_handler(make_request('', 'POST'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('Grade is past due', response.text)
+
     def test_the_outcome_handler_denies_a_lti_1p3_registration(self):
         """
         A placement resolved to LTI 1.3 fails closed instead of reading 1.1 credentials.
@@ -2328,17 +2344,40 @@ class TestResultServiceHandler(TestLtiConsumerXBlock):
 
         assert not mock_log_auth_header.called
 
-    @patch('lti_consumer.lti_xblock.LtiConsumerXBlock.is_past_due')
-    def test_accept_grades_past_due_false_and_is_past_due_true(self, mock_is_past_due):
+    def test_a_past_due_grade_is_denied_by_the_registration_deadline_default(self):
         """
-        Test 404 response returned when `accept_grades_past_due` is False
-        and `is_past_due` is True
+        The inherited registration default denies late grades, so a past-due callback
+        returns 404 even when the block's own field still accepts them.
         """
-        mock_is_past_due.return_value = True
-        self.xblock.accept_grades_past_due = False
-        response = self.xblock.result_service_handler(make_request('', 'GET'))
+        self.xblock.accept_grades_past_due = True
+        self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P1,
+            accept_grades_after_due_date=False,
+        )
+
+        with patch.object(LtiConsumerXBlock, 'is_past_due', return_value=True):
+            response = self.xblock.result_service_handler(make_request('', 'GET'))
 
         self.assertEqual(response.status_code, 404)
+
+    def test_an_on_time_grade_is_accepted_when_the_registration_denies_late_grades(self):
+        """
+        Only a past-due callback is denied; the bound method is called rather than tested
+        for truthiness, so an on-time grade survives a denying registration default.
+        """
+        self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P1,
+            accept_grades_after_due_date=False,
+        )
+
+        with patch.object(LtiConsumerXBlock, 'is_past_due', return_value=False), \
+                patch('lti_consumer.lti_1p1.consumer.LtiConsumer1p1.verify_result_headers', Mock(return_value=True)), \
+                patch('lti_consumer.lti_xblock.parse_handler_suffix', return_value=FAKE_USER_ID), \
+                patch.object(LtiConsumerXBlock, '_result_service_get', return_value={}) as result_get:
+            response = self.xblock.result_service_handler(make_request('', 'GET'))
+
+        self.assertEqual(response.status_code, 200)
+        result_get.assert_called_once()
 
     @patch('lti_consumer.lti_1p1.consumer.LtiConsumer1p1.verify_result_headers', Mock(return_value=True))
     @patch('lti_consumer.lti_xblock.parse_handler_suffix')

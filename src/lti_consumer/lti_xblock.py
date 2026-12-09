@@ -1993,7 +1993,7 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         if settings.DEBUG:
             log_authorization_header(request, lti_consumer.oauth_key, lti_consumer.oauth_secret)
 
-        if not self._get_effective_setting(snapshot.resolved, 'accept_grades_past_due') and self.is_past_due:
+        if not self._get_effective_setting(snapshot.resolved, 'accept_grades_past_due') and self.is_past_due():
             return Response(status=404)  # have to do 404 due to spec, but 400 is better, with error msg in body
 
         try:

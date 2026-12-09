@@ -14,7 +14,7 @@ from opaque_keys.edx.keys import UsageKey
 from lti_consumer.data import Lti1p3LaunchData
 from lti_consumer.exceptions import MissingServiceRow
 from lti_consumer.lti_xblock import LtiConsumerXBlock
-from lti_consumer.models import LtiConfiguration, LtiDlContentItem
+from lti_consumer.models import LtiAgsLineItem, LtiConfiguration, LtiDlContentItem
 from lti_consumer.resolver import resolve
 from lti_consumer.tests.test_utils import TestBaseWithPatch, make_reusable_configuration, make_xblock
 from lti_consumer.utils import cache_lti_1p3_launch_data
@@ -527,6 +527,91 @@ class LtiDeepLinkingContentEndpointTestCase(LtiDeepLinkingTestCase):
         self.assertEqual(resp.status_code, 403)
         self._load_block_as_user_patch.assert_not_called()
         self._load_block_patch.assert_not_called()
+
+    @patch('lti_consumer.plugin.views.has_block_access', return_value=True)
+    def test_cached_launch_data_for_another_placement_is_denied(self, _has_block_access_patcher):
+        """
+        Cached launch data that names another placement is denied before any link,
+        consumer or AGS work, instead of pairing this placement's settings with that row.
+        """
+        LtiDlContentItem.objects.create(
+            lti_configuration=self.lti_config,
+            content_type=LtiDlContentItem.LTI_RESOURCE_LINK,
+            attributes={},
+        )
+        other_block = make_xblock('lti_consumer', LtiConsumerXBlock, {})
+        other_placement = LtiConfiguration.objects.create(
+            location=other_block.scope_ids.usage_id,
+            version=LtiConfiguration.LTI_1P3,
+            reusable_configuration=self.configuration,
+        )
+        launch_data_key = cache_lti_1p3_launch_data(Lti1p3LaunchData(
+            user_id="1",
+            user_role="student",
+            config_id=other_placement.config_id,
+            resource_link_id="resource_link_id",
+        ))
+        url = '/lti_consumer/v1/lti/{}/lti-dl/content?launch_data_key={}'.format(
+            self.lti_config.id, launch_data_key
+        )
+
+        with patch('lti_consumer.plugin.views.resolve') as resolve_mock, \
+                patch.object(LtiConfiguration, 'get_lti_consumer') as get_consumer_mock:
+            resp = self.client.get(url)
+
+        self.assertEqual(resp.status_code, 403)
+        resolve_mock.assert_not_called()
+        get_consumer_mock.assert_not_called()
+        self.assertFalse(LtiAgsLineItem.objects.exists())
+
+    @patch('lti_consumer.plugin.views.has_block_access', return_value=False)
+    @patch('lti_consumer.plugin.views.resolve')
+    def test_binding_mismatch_denial_waits_for_authorization(
+        self, resolve_mock, _has_block_access_patcher,
+    ):
+        """
+        A caller without access gets the access denial, never the binding-specific one.
+        """
+        other_block = make_xblock('lti_consumer', LtiConsumerXBlock, {})
+        other_placement = LtiConfiguration.objects.create(
+            location=other_block.scope_ids.usage_id,
+            version=LtiConfiguration.LTI_1P3,
+            reusable_configuration=self.configuration,
+        )
+        launch_data_key = cache_lti_1p3_launch_data(Lti1p3LaunchData(
+            user_id="1",
+            user_role="student",
+            config_id=other_placement.config_id,
+            resource_link_id="resource_link_id",
+        ))
+        url = '/lti_consumer/v1/lti/{}/lti-dl/content?launch_data_key={}'.format(
+            self.lti_config.id, launch_data_key
+        )
+
+        resp = self.client.get(url)
+
+        self.assertEqual(resp.status_code, 403)
+        resolve_mock.assert_not_called()
+        self.assertNotContains(resp, 'does not belong to this placement', status_code=403)
+
+    @patch('lti_consumer.plugin.views.has_block_access', return_value=True)
+    def test_cached_launch_data_without_config_id_is_denied(self, _has_block_access_patcher):
+        """
+        Cached launch data that names no placement cannot be paired with this one.
+        """
+        launch_data_key = cache_lti_1p3_launch_data(Lti1p3LaunchData(
+            user_id="1",
+            user_role="student",
+            config_id=None,
+            resource_link_id="resource_link_id",
+        ))
+        url = '/lti_consumer/v1/lti/{}/lti-dl/content?launch_data_key={}'.format(
+            self.lti_config.id, launch_data_key
+        )
+
+        resp = self.client.get(url)
+
+        self.assertEqual(resp.status_code, 403)
 
     @patch('lti_consumer.plugin.views.has_block_access', return_value=False)
     @patch('lti_consumer.plugin.views.resolve')

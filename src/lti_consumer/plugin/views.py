@@ -782,6 +782,17 @@ def deep_linking_content_endpoint(request, lti_config_id):
         )
         raise PermissionDenied
 
+    if str(getattr(launch_data, 'config_id', None)) != str(lti_config.config_id):
+        log.warning(
+            "Cached launch data for LTI Config %r names another placement; denying preview.",
+            lti_config_id,
+        )
+        return _render_launch_error(
+            request,
+            'The launch data does not belong to this placement.',
+            HTTP_403_FORBIDDEN,
+        )
+
     try:
         resolved = resolve(published_block)
     except PlacementResolutionError as exc:

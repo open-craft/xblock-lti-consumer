@@ -966,6 +966,9 @@ class LtiConfiguration(models.Model):
                     if 'display_name' in placement_settings:
                         default_values['label'] = placement_settings['display_name']
 
+                label_max_length = LtiAgsLineItem._meta.get_field('label').max_length
+                default_values['label'] = str(default_values['label'] or '')[:label_max_length]
+
                 lineitem = LtiAgsLineItem.objects.create(
                     lti_configuration=self,
                     resource_link_id=self.location,
