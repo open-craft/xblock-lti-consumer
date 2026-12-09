@@ -76,6 +76,7 @@ except ModuleNotFoundError:  # For backward compatibility with releases older th
     from xblockutils.resources import ResourceLoader
     from xblockutils.studio_editable import StudioEditableXBlockMixin
 
+from . import published_branch
 from .data import Lti1p3LaunchData
 from .exceptions import LtiError, PlacementResolutionError, ReusableConfigurationUnavailable
 from .filters import get_external_config_from_filter
@@ -200,12 +201,6 @@ PLACEMENT_PRESENTATION_FIELDS = (
 _MAX_SCORE_NOT_GIVEN = object()
 
 _BranchSnapshot = namedtuple('_BranchSnapshot', ['placement', 'resolved', 'consumer', 'serves_published'])
-
-PII_SHARING_SELECTIONS = (
-    ('ask_to_send_username', 'pii_share_username'),
-    ('ask_to_send_full_name', 'pii_share_full_name'),
-    ('ask_to_send_email', 'pii_share_email'),
-)
 
 LTI_1P3_LAUNCH_UNAVAILABLE = (
     "An LTI 1.3 launch can only start from the published version of this component. "
@@ -914,13 +909,19 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             external = self.config_type == 'external'
 
         if external:
-            return tuple(bool(getattr(self, block_field)) for block_field, _ in PII_SHARING_SELECTIONS)
+            return tuple(
+                bool(getattr(self, block_field))
+                for block_field, _ in published_branch.PII_SHARING_SELECTIONS
+            )
 
         if resolved is None:
             return (False, False, False)
 
         configuration = resolved.configuration
-        return tuple(bool(getattr(configuration, config_field)) for _, config_field in PII_SHARING_SELECTIONS)
+        return tuple(
+            bool(getattr(configuration, config_field))
+            for _, config_field in published_branch.PII_SHARING_SELECTIONS
+        )
 
     @property
     def editable_fields(self):
@@ -1397,45 +1398,14 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             return None
         if placement is None:
             placement = get_placement_configuration(self)
-        serves_published = resolved.version != 'lti_1p3' or self._published_branch_serves(resolved)
+        serves_published = (
+            resolved.version != 'lti_1p3' or published_branch.serves_published(self, resolved)
+        )
         return _BranchSnapshot(
             placement=placement,
             resolved=resolved,
             consumer=placement.get_lti_consumer(resolved, seed_declarative_line_item=serves_published),
             serves_published=serves_published,
-        )
-
-    def _published_branch_serves(self, resolved):
-        """Return whether the published branch carries the same authored launch inputs."""
-        try:
-            published = compat.load_published_xblock(self.scope_ids.usage_id)
-        except Exception:  # pylint: disable=broad-except
-            log.warning("Could not load the published branch of %s", self.scope_ids.usage_id, exc_info=True)
-            return False
-        if published is None:
-            return False
-        # pylint: disable=import-outside-toplevel
-        from lti_consumer.resolver import PLACEMENT_OVERRIDE_ALLOWLIST
-        if (getattr(published, 'config_type', None) == 'external') != resolved.external:
-            return False
-        if not resolved.external:
-            published_overrides = published.placement_overrides or {}
-            overrides = self.placement_overrides or {}
-            return (
-                str(published.reusable_configuration_id or '').strip().lower() ==
-                str(self.reusable_configuration_id or '').strip().lower() and
-                all(
-                    published_overrides.get(name) == overrides.get(name)
-                    for name in PLACEMENT_OVERRIDE_ALLOWLIST
-                )
-            )
-        return all(
-            getattr(published, name, None) == getattr(self, name, None)
-            for name in (
-                'external_config',
-                *PLACEMENT_OVERRIDE_ALLOWLIST,
-                *(block_field for block_field, _ in PII_SHARING_SELECTIONS),
-            )
         )
 
     def _get_effective_setting(self, resolved, name):

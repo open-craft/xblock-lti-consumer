@@ -34,7 +34,7 @@ from lti_consumer.lti_xblock import (
     valid_config_type_values,
 )
 from lti_consumer.resolver import resolve
-from lti_consumer.models import LtiConfiguration, ReusableLtiConfiguration
+from lti_consumer.models import LtiAgsLineItem, LtiConfiguration, ReusableLtiConfiguration
 from lti_consumer.tests import test_utils
 from lti_consumer.tests.test_utils import (
     FAKE_USER_ID,
@@ -53,6 +53,7 @@ HTML_LAUNCH_MODAL_BUTTON = 'btn-lti-modal'
 HTML_LAUNCH_NEW_WINDOW_BUTTON = 'btn-lti-new-window'
 HTML_IFRAME = '<iframe'
 STUDIO_CUSTOM_PARAMETER_ERROR = 'Custom Parameters should be strings in "x=y" format.'
+DEEP_LINKING_CONFIGURE_LINK = 'Deep Linking Launch - Configure tool'
 
 TOOL_LAUNCH_URL = 'http://tool.example/launch'
 TOOL_1P1_LAUNCH_URL = 'http://tool.example/1p1'
@@ -1701,6 +1702,21 @@ class TestPublishedBranchConsistency(TestLtiConsumerXBlock):
         )
         self.xblock.runtime.service.return_value = None
 
+    def enable_deep_linking(self):
+        """Enable Deep Linking on this branch's registration."""
+        self.configuration.lti_advantage_deep_linking_enabled = True
+        self.configuration.lti_advantage_deep_linking_launch_url = 'http://tool.example/deep-link'
+        self.configuration.save()
+
+    def launch_data(self):
+        """Return the launch data for a launch of this placement."""
+        return Lti1p3LaunchData(
+            user_id='1',
+            user_role='student',
+            config_id=self.placement.config_id,
+            resource_link_id=str(self.xblock.scope_ids.usage_id),
+        )
+
     def serve_published(self, **fields):
         """Serve a published branch that copies this branch's authored inputs, then fields."""
         published = make_xblock('lti_consumer', LtiConsumerXBlock, {})
@@ -1719,6 +1735,7 @@ class TestPublishedBranchConsistency(TestLtiConsumerXBlock):
         Distinct selection is the whole difference: the draft selects its own registration
         while the published branch selects another, so the callback would serve the other.
         """
+        self.enable_deep_linking()
         other = make_reusable_configuration(
             version=ReusableLtiConfiguration.LTI_1P3,
             **make_registration_fields(),
@@ -1733,6 +1750,8 @@ class TestPublishedBranchConsistency(TestLtiConsumerXBlock):
         # No preflight URL, so no deep linking or OIDC launch is initiated or cached.
         launch_data.assert_not_called()
         launch_info.assert_not_called()
+        # Deep Linking is configured, but this branch cannot start the flow.
+        self.assertNotIn(DEEP_LINKING_CONFIGURE_LINK, fragment.content)
         # The author still sees the tool registration information of this branch.
         self.assertIn('draft-client-id', fragment.content)
 
@@ -1750,6 +1769,29 @@ class TestPublishedBranchConsistency(TestLtiConsumerXBlock):
         self.assertNotIn(HTML_IFRAME, fragment.content)
         launch_data.assert_not_called()
 
+    def test_a_matching_published_branch_offers_the_deep_linking_configuration(self):
+        """Deep Linking is enabled and the branches match, so the author can configure the tool."""
+        self.enable_deep_linking()
+        self.serve_published()
+
+        with patch.object(LtiConsumerXBlock, 'get_lti_1p3_launch_data', return_value=self.launch_data()):
+            fragment = self.xblock.author_view({})
+
+        self.assertNotIn(LTI_1P3_LAUNCH_UNAVAILABLE, fragment.content)
+        self.assertIn(DEEP_LINKING_CONFIGURE_LINK, fragment.content)
+
+    def test_a_draft_override_equal_to_the_default_still_diverges(self):
+        """An authored value equal to the registration default is still an authored input."""
+        self.serve_published(placement_overrides={})
+        self.xblock.placement_overrides = {'weight': 4}
+        self.xblock.save()
+
+        with patch.object(LtiConsumerXBlock, 'get_lti_1p3_launch_data') as launch_data:
+            fragment = self.xblock.author_view({})
+
+        self.assertIn(LTI_1P3_LAUNCH_UNAVAILABLE, fragment.content)
+        launch_data.assert_not_called()
+
     def test_a_matching_published_branch_keeps_the_author_launch_information(self):
         """The same authored inputs resolve the same placement, so the launch stays."""
         self.serve_published()
@@ -1762,26 +1804,30 @@ class TestPublishedBranchConsistency(TestLtiConsumerXBlock):
         launch_info.assert_called_once()
 
     def test_a_diverged_draft_preview_does_not_seed_the_declarative_line_item(self):
-        """The preview build withholds the shared LineItem; a served branch may seed it."""
+        """A render of a branch the callbacks do not serve creates no shared LineItem.
+
+        The preview still builds its tool and enables the service, but creates no row; a
+        render of the matching published branch then seeds it.
+        """
         other = make_reusable_configuration(
             version=ReusableLtiConfiguration.LTI_1P3,
             **make_registration_fields(),
         )
         self.serve_published(reusable_configuration_id=str(other.passport_id))
 
-        with patch.object(LtiConfiguration, 'get_lti_consumer', autospec=True, return_value=Mock()) as build:
-            preview = self.xblock._get_branch_snapshot()  # pylint: disable=protected-access
+        with patch.object(LtiConsumerXBlock, 'get_lti_1p3_launch_data', return_value=None), \
+                patch('lti_consumer.api.get_lti_1p3_launch_info', return_value={}):
+            self.xblock.author_view({})
 
-        self.assertFalse(preview.serves_published)
-        self.assertFalse(build.call_args.kwargs['seed_declarative_line_item'])
+        self.assertFalse(LtiAgsLineItem.objects.exists())
 
         self.serve_published()
 
-        with patch.object(LtiConfiguration, 'get_lti_consumer', autospec=True, return_value=Mock()) as build:
-            served = self.xblock._get_branch_snapshot()  # pylint: disable=protected-access
+        with patch.object(LtiConsumerXBlock, 'get_lti_1p3_launch_data', return_value=None), \
+                patch('lti_consumer.api.get_lti_1p3_launch_info', return_value={}):
+            self.xblock.author_view({})
 
-        self.assertTrue(served.serves_published)
-        self.assertTrue(build.call_args.kwargs['seed_declarative_line_item'])
+        self.assertEqual(LtiAgsLineItem.objects.count(), 1)
 
     def test_an_inert_authored_field_does_not_block_a_reusable_launch(self):
         """Only the selection and override map decide; block mode and settings are inert."""
