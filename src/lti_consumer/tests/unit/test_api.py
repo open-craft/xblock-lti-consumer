@@ -98,9 +98,15 @@ class Lti1P3TestCase(TestBaseWithPatch):
         values.update(kwargs)
         return LtiConfiguration.objects.create(**values)
 
-    def resolved_external(self):
-        """Return the resolution the external mode reports: no selection, no registration."""
-        return ResolvedPlacement(configuration=None, version=None, external=True, settings={})
+    def resolved_external(self, external_config_id='test-app:test-slug', version=LtiConfiguration.LTI_1P3):
+        """Return the resolution an external placement reports: no registration, authored inputs."""
+        return ResolvedPlacement(
+            configuration=None,
+            version=version,
+            external=True,
+            settings={},
+            external_config_id=external_config_id,
+        )
 
 
 class TestPlacementConfigurationReads(Lti1P3TestCase):
@@ -792,21 +798,22 @@ class TestGetLti1p3LaunchInfo(Lti1P3TestCase):
             '[\n    {\n        "test": "this is a test attribute"\n    }\n]',
         )
 
-    @patch('lti_consumer.api.get_external_config_from_filter')
+    @patch('lti_consumer.models.get_external_config_from_filter')
     def test_launch_info_for_an_external_configuration(self, filter_mock):
         """An external placement keeps the provider's identity and setup URLs."""
         external_id = 'test-app:test-slug'
         external_config = {'lti_1p3_client_id': 'test-client-id', 'lti_1p3_deployment_id': '12'}
         filter_mock.return_value = external_config
-        lti_config = self.make_placement_row(
+        self.make_placement_row(
             config_id=_test_config_id,
             config_store=LtiConfiguration.CONFIG_EXTERNAL,
-            external_id=external_id,
+            # The stored copy is stale content the authored reference replaced.
+            external_id='old-app:old-slug',
         )
 
         launch_info = get_lti_1p3_launch_info(
             self._get_lti_1p3_launch_data(),
-            self.resolved_external(),
+            self.resolved_external(external_config_id=external_id),
         )
 
         self.assertEqual(
@@ -814,12 +821,12 @@ class TestGetLti1p3LaunchInfo(Lti1P3TestCase):
             {
                 'client_id': external_config.get('lti_1p3_client_id'),
                 'keyset_url': 'https://example.com/api/lti_consumer/v1/public_keysets/{}'.format(
-                    lti_config.external_id.replace(':', '/'),
+                    external_id.replace(':', '/'),
                 ),
                 'deployment_id': external_config.get('lti_1p3_deployment_id', '1'),
                 'oidc_callback': 'https://example.com/api/lti_consumer/v1/launch/',
                 'token_url': 'https://example.com/api/lti_consumer/v1/token/{}'.format(
-                    lti_config.external_id.replace(':', '/'),
+                    external_id.replace(':', '/'),
                 ),
                 'deep_linking_launch_url': None,
                 'deep_linking_content_items': None,

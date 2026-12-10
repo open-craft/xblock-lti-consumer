@@ -240,27 +240,81 @@ class TestLti1p3KeysetEndpoint(TestBaseWithPatch):
 
         self.assertEqual(response.status_code, 404)
 
-    @patch('lti_consumer.plugin.views.get_external_config_from_filter')
+    @patch('lti_consumer.models.get_external_config_from_filter')
     def test_an_external_placement_publishes_the_external_keyset(self, filter_mock):
         """
         The location route keeps an external configuration's own identity source.
+
+        The provider is the one the published content authors; the row's stored copy is
+        stale and cannot publish another tool's key.
         """
         external_jwk = {'keys': [{'kid': 'external-key'}]}
         filter_mock.return_value = {'version': LtiConfiguration.LTI_1P3, 'lti_1p3_public_jwk': external_jwk}
         placement = LtiConfiguration.objects.create(
             version=LtiConfiguration.LTI_1P3,
             config_store=LtiConfiguration.CONFIG_EXTERNAL,
-            external_id='test:external',
+            external_id='stale:provider',
             location='block-v1:course+test+2020+type@problem+block@external-keyset',
         )
-        external_block = make_published_block(placement.location, config_type='external')
+        external_block = make_published_block(
+            placement.location,
+            config_type='external',
+            external_config='authored:provider',
+        )
 
         with serve_published({placement.location: external_block}):
             response = self.client.get(f'/lti_consumer/v1/public_keysets/{placement.location}')
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(json.loads(response.content.decode('utf-8')), external_jwk)
-        filter_mock.assert_called_once_with({}, 'test:external')
+        filter_mock.assert_called_once_with({}, 'authored:provider')
+
+    @patch('lti_consumer.models.get_external_config_from_filter')
+    def test_an_unversioned_external_provider_publishes_the_keyset_its_branch_serves(self, filter_mock):
+        """
+        A provider that omits its version is served as the authored version says.
+
+        The stale row column says 1.1; the authored branch says 1.3, so the key that signs
+        this placement's launches stays published.
+        """
+        external_jwk = {'keys': [{'kid': 'external-key'}]}
+        filter_mock.return_value = {'lti_1p3_public_jwk': external_jwk}
+        placement = LtiConfiguration.objects.create(
+            version=LtiConfiguration.LTI_1P1,
+            config_store=LtiConfiguration.CONFIG_EXTERNAL,
+            external_id='authored:provider',
+            location='block-v1:course+test+2020+type@problem+block@external-unversioned',
+        )
+        external_block = make_published_block(
+            placement.location,
+            config_type='external',
+            external_config='authored:provider',
+            lti_version=LtiConfiguration.LTI_1P3,
+        )
+
+        with serve_published({placement.location: external_block}):
+            response = self.client.get(f'/lti_consumer/v1/public_keysets/{placement.location}')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.content.decode('utf-8')), external_jwk)
+
+    def test_an_external_placement_without_an_authored_provider_is_denied(self):
+        """A placement with no authored provider reference publishes no keyset."""
+        placement = LtiConfiguration.objects.create(
+            version=LtiConfiguration.LTI_1P3,
+            config_store=LtiConfiguration.CONFIG_EXTERNAL,
+            external_id='stale:provider',
+            location='block-v1:course+test+2020+type@problem+block@external-no-selection',
+        )
+        external_block = make_published_block(placement.location, config_type='external')
+
+        with serve_published({placement.location: external_block}), patch(
+            'lti_consumer.models.get_external_config_from_filter',
+        ) as provider:
+            response = self.client.get(f'/lti_consumer/v1/public_keysets/{placement.location}')
+
+        self.assertEqual(response.status_code, 404)
+        provider.assert_not_called()
 
     def test_invalid_usage_key(self):
         """
@@ -1305,19 +1359,29 @@ class TestLti1p3AccessTokenEndpoint(TestBaseWithPatch):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.json(), {'error': 'inactive_configuration'})
 
+    @patch('lti_consumer.models.get_external_config_from_filter')
     @patch('lti_consumer.plugin.views.LtiConfiguration.get_lti_consumer')
-    def test_external_configuration_keeps_its_location_token_route(self, get_lti_consumer):
+    def test_external_configuration_keeps_its_location_token_route(self, get_lti_consumer, filter_mock):
         """
         An external configuration keeps supplying identity on the location route.
+
+        The route serves the provider the published content authors and the version it
+        authors, not the row's stale stored copies of either.
         """
         get_lti_consumer.return_value.access_token.return_value = {'access_token': 'external-token'}
+        filter_mock.return_value = {'version': LtiConfiguration.LTI_1P3}
         placement = LtiConfiguration.objects.create(
-            version=LtiConfiguration.LTI_1P3,
+            version=LtiConfiguration.LTI_1P1,
             config_store=LtiConfiguration.CONFIG_EXTERNAL,
-            external_id='test:external',
+            external_id='stale:provider',
             location='block-v1:course+test+2020+type@problem+block@external-token',
         )
-        external_block = make_published_block(placement.location, config_type='external')
+        external_block = make_published_block(
+            placement.location,
+            config_type='external',
+            external_config='authored:provider',
+            lti_version=LtiConfiguration.LTI_1P3,
+        )
 
         url = reverse(
             'lti_consumer:lti_consumer.access_token_via_location',
@@ -1326,7 +1390,10 @@ class TestLti1p3AccessTokenEndpoint(TestBaseWithPatch):
         with serve_published({placement.location: external_block}):
             response = self.client.post(url)
 
-        self.assertTrue(get_lti_consumer.call_args.args[0].external)
+        resolved = get_lti_consumer.call_args.args[0]
+        self.assertTrue(resolved.external)
+        self.assertEqual(resolved.external_config_id, 'authored:provider')
+        filter_mock.assert_called_once_with({}, 'authored:provider')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {'access_token': 'external-token'})
 

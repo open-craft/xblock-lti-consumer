@@ -143,9 +143,15 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
             external_id="test-external-id"
         )
 
-    def resolved_external(self):
-        """Return the resolution the external mode reports: no selection, no registration."""
-        return ResolvedPlacement(configuration=None, version=None, external=True, settings={})
+    def resolved_external(self, external_config_id='test:external', version=LtiConfiguration.LTI_1P3):
+        """Return the resolution an external placement reports: no registration, authored inputs."""
+        return ResolvedPlacement(
+            configuration=None,
+            version=version,
+            external=True,
+            settings={},
+            external_config_id=external_config_id,
+        )
 
     @patch("lti_consumer.models.LtiConfiguration._get_lti_1p3_consumer")
     @patch("lti_consumer.models.LtiConfiguration._get_lti_1p1_consumer")
@@ -178,21 +184,28 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
 
         lti_1p3_mock.assert_called_once_with(resolved, seed_declarative_line_item=True)
 
-    def test_an_external_placement_without_an_external_id_fails_closed(self):
+    def test_an_external_placement_without_an_authored_external_id_fails_closed(self):
         """
-        A NULL external ID is a typed failure, never a read of every configuration.
+        A blank authored provider reference is a typed failure, never a read of every config.
 
-        The column is nullable, so a legacy row can carry no provider source at all; the
-        filter would otherwise return every configuration as if it were this placement's.
+        The row's stored copy is not a fallback: a runtime read selects the provider from the
+        content's authored reference, and the filter with no ID would return every
+        configuration as if it were this placement's.
         """
+        with patch('lti_consumer.models.get_external_config_from_filter') as filter_mock:
+            with self.assertRaises(ReusableConfigurationUnavailable):
+                self.lti_1p1_external.get_lti_consumer(self.resolved_external(external_config_id=''))
+
+        filter_mock.assert_not_called()
+
+    def test_the_row_only_external_compatibility_read_keeps_its_blank_id_guard(self):
+        """The row-only compatibility read still denies a row carrying no stored provider."""
         self.lti_1p1_external.external_id = None
         self.lti_1p1_external.save()
 
         with patch('lti_consumer.models.get_external_config_from_filter') as filter_mock:
             with self.assertRaises(ReusableConfigurationUnavailable):
                 self.lti_1p1_external.get_external_version()
-            with self.assertRaises(ReusableConfigurationUnavailable):
-                self.lti_1p1_external.get_lti_consumer(self.resolved_external())
 
         filter_mock.assert_not_called()
 
@@ -210,7 +223,16 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         }
         mock_consumer.return_value = "consumer"
 
-        self.assertEqual(self.lti_1p1_external.get_lti_consumer(self.resolved_external()), "consumer")
+        with self.assertNumQueries(0):
+            self.assertEqual(
+                self.lti_1p1_external.get_lti_consumer(
+                    self.resolved_external(version=LtiConfiguration.LTI_1P1),
+                ),
+                "consumer",
+            )
+
+        # The authored reference selects the provider; this row stores another one.
+        mock_filter.assert_called_once_with({}, "test:external")
         mock_consumer.assert_called_once_with("https://example.com", "client_key", "secret")
 
     @patch("lti_consumer.models.external_multiple_launch_urls_enabled", return_value=False)
@@ -221,10 +243,9 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self, mock_filter, mock_build, mock_1p1, _multiple_launch_urls
     ):
         """
-        When config_store is external, the version from external config
-        should take priority over the stored version field.
+        The provider's own version selects the consumer for an external placement.
         """
-        # External config returns LTI 1.3, even though local version is LTI 1.1
+        # External config returns LTI 1.3, even though the row and the branch say LTI 1.1.
         mock_filter.return_value = {
             "version": LtiConfiguration.LTI_1P3,
             "lti_1p3_client_id": "test-client",
@@ -233,20 +254,52 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         # The block-level multiple-launch-URLs feature is read from the placement's course.
         self.lti_1p1_external.location = 'block-v1:course+test+2020+type@problem+block@external-1p1'
 
-        result = self.lti_1p1_external.get_lti_consumer(self.resolved_external())
+        result = self.lti_1p1_external.get_lti_consumer(
+            self.resolved_external(version=LtiConfiguration.LTI_1P1),
+        )
 
         self.assertEqual(result, "lti_1p3_consumer")
         mock_build.assert_called_once()
         self.assertIs(mock_build.call_args.args[0], LtiAdvantageConsumer)
         mock_1p1.assert_not_called()
+        mock_filter.assert_called_once_with({}, "test:external")
+
+    @patch("lti_consumer.models.LtiConsumer1p1")
+    @patch("lti_consumer.models.get_external_config_from_filter")
+    def test_a_provider_without_a_version_uses_the_authored_version_not_the_row(
+        self, mock_filter, mock_consumer
+    ):
+        """
+        An unversioned provider leaves the version the branch authors, never the stored column.
+
+        Nothing keeps the row's version current, so it cannot decide what an external
+        placement's launch dispatches as.
+        """
+        mock_filter.return_value = {
+            "lti_1p1_client_key": "client_key",
+            "lti_1p1_client_secret": "secret",
+            "lti_1p1_launch_url": "https://example.com",
+        }
+        mock_consumer.return_value = "consumer"
+        # The row's stale column says 1.3 while the authored branch says 1.1.
+        self.lti_1p1_external.version = LtiConfiguration.LTI_1P3
+        self.lti_1p1_external.save()
+
+        consumer = self.lti_1p1_external.get_lti_consumer(
+            self.resolved_external(version=LtiConfiguration.LTI_1P1),
+        )
+
+        self.assertEqual(consumer, "consumer")
+        mock_consumer.assert_called_once_with("https://example.com", "client_key", "secret")
 
     @patch("lti_consumer.models.get_external_config_from_filter")
     def test_get_external_version_falls_back_on_external_without_version(
         self, mock_filter
     ):
         """
-        External config without a "version" key falls back to the
-        stored version field.
+        The row-only compatibility read keeps the stored version as its fallback.
+
+        Runtime reads take the authored version instead; this pins the legacy API only.
         """
         mock_filter.return_value = {"lti_1p3_client_id": "test"}
         config = LtiConfiguration.objects.create(

@@ -4,7 +4,7 @@
 - The registration supplies version, identity and defaults; a placement overrides
   allowlisted fields by key presence in placement_overrides.
 - A published read raises MissingPublishedBlock instead of falling back to the draft.
-- External-mode placements pass through with no registration read.
+- External-mode placements carry only their authored provider reference and version.
 - Binding states and launch-only failures are reported separately.
 - The allowlist is docs/decisions/0009-reusable-configuration-placement-allowlist.rst.
 """
@@ -96,6 +96,7 @@ class _Binding(NamedTuple):
     status: BindingState
     reason: ResolutionReason | None
     external: bool = False
+    external_config_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -142,14 +143,18 @@ class ResolvedPlacement:
     or the retained passport table. version is that registration's version. settings holds
     the effective value of every allowlisted field, keyed by the XBlock field name the
     override dictionary uses. external marks a placement in the external mode, which keeps
-    its own identity and settings source, so version is None and the caller reads the
-    provider version with the placement row as the historical fallback.
+    its own identity and settings source: configuration is None, external_config_id is the
+    provider reference the content authors and version is the block's own authored
+    lti_version, which is the fallback a provider that omits its version leaves. The
+    placement row's stored provider ID and version are never read, and the provider's own
+    version is applied by the caller that reads the provider.
     """
 
     configuration: ReusableLtiConfiguration | None
     version: str | None
     external: bool
     settings: dict
+    external_config_id: str | None = None
 
 
 class PublishedBinding(NamedTuple):
@@ -158,12 +163,15 @@ class PublishedBinding(NamedTuple):
     A verification-only read publishes the keyset a registration has already signed with,
     and a keyset carries no placement settings. configuration is the selected registration,
     or None for an external placement. version is that registration's version, and external
-    marks the mode that keeps its own identity source.
+    marks the mode that keeps its own identity source: external_config_id is the provider
+    reference the content authors and version is the block's authored fallback for a
+    provider that omits its own.
     """
 
     configuration: ReusableLtiConfiguration | None
     version: str | None
     external: bool
+    external_config_id: str | None = None
 
 
 def resolve(block, *, require_active=True):
@@ -180,10 +188,20 @@ def resolve(block, *, require_active=True):
     passes False: selection, existence, coverage, version, identity and completeness are
     still checked, and only the active gate is skipped. A keyset read, which needs no launch
     URL and no placement settings, uses resolve_published_binding instead.
+
+    An external placement reads only its authored provider reference and the block's own
+    authored version, so a gradebook or authoring read needs no provider call and no
+    placement row.
     """
     binding = _binding(block, require_active=require_active)
     if binding.external:
-        return ResolvedPlacement(configuration=None, version=None, external=True, settings={})
+        return ResolvedPlacement(
+            configuration=None,
+            version=_authored_version(block),
+            external=True,
+            settings={},
+            external_config_id=binding.external_config_id,
+        )
     if binding.status is not BindingState.OK:
         raise _binding_error(binding, _usage_key(block))
 
@@ -221,12 +239,19 @@ def resolve_published_binding(usage_key):
     override map is never read, so malformed content overrides cannot hide a usable keyset.
     The caller reads the identity itself (get_runtime_identity), which denies a missing or
     inconsistent one. A missing or unsupported location raises MissingPublishedBlock rather
-    than reading a substitute.
+    than reading a substitute. An external placement reports the provider reference the
+    content authors and the block's authored version, so the reader applies the provider's
+    own version and key without reading the placement row.
     """
     block = load_published_block(usage_key)
     binding = _binding(block, require_active=False)
     if binding.external:
-        return PublishedBinding(configuration=None, version=None, external=True)
+        return PublishedBinding(
+            configuration=None,
+            version=_authored_version(block),
+            external=True,
+            external_config_id=binding.external_config_id,
+        )
     if binding.status is not BindingState.OK:
         raise _binding_error(binding, _usage_key(block))
     return PublishedBinding(
@@ -254,8 +279,8 @@ def binding_status(block):
     """Return what the caller's block currently selects, without raising.
 
     This is the binding validation resolve uses, reported as values for authoring surfaces.
-    An external placement has no selection to report and returns ok. Version and
-    completeness are launch-only and are not reported here.
+    An external placement selects no registration and returns ok; resolve reports the provider
+    reference it authors. Version and completeness are launch-only and are not reported here.
     """
     binding = _binding(block)
     return BindingStatus(binding.status, binding.reason)
@@ -268,7 +293,13 @@ def _binding(block, *, require_active=True):
     has to pass the coverage check.
     """
     if _is_external(block):
-        return _Binding(configuration=None, status=BindingState.OK, reason=None, external=True)
+        return _Binding(
+            configuration=None,
+            status=BindingState.OK,
+            reason=None,
+            external=True,
+            external_config_id=_external_selection(block),
+        )
 
     usage_key = _usage_key(block)
     selection = str(getattr(block, 'reusable_configuration_id', '') or '').strip()
@@ -302,6 +333,16 @@ def _binding_error(binding, usage_key):
 def _is_external(block):
     """Return whether the block is in the external mode, which keeps its own sources."""
     return getattr(block, 'config_type', None) == EXTERNAL_CONFIG_TYPE
+
+
+def _external_selection(block):
+    """Return the provider reference this content authors, never the placement row's copy."""
+    return str(getattr(block, 'external_config', '') or '').strip()
+
+
+def _authored_version(block):
+    """Return the version the block itself authors, the fallback for an unversioned provider."""
+    return str(getattr(block, 'lti_version', '') or '') or None
 
 
 def _usage_key(block):

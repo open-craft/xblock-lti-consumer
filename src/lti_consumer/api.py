@@ -13,8 +13,12 @@ from opaque_keys.edx.keys import CourseKey
 from lti_consumer.lti_1p3.constants import LTI_1P3_ROLE_MAP
 
 from .exceptions import MissingPublishedBlock, MissingServiceRow
-from .filters import get_external_config_from_filter
-from .models import CourseAllowPIISharingInLTIFlag, LtiConfiguration, LtiDlContentItem
+from .models import (
+    CourseAllowPIISharingInLTIFlag,
+    LtiConfiguration,
+    LtiDlContentItem,
+    external_config_from_selection,
+)
 from .resolver import resolve, resolve_published
 from .utils import (
     get_cache_key,
@@ -121,8 +125,9 @@ def get_lti_1p3_launch_info(launch_data, resolved=None):
     # Display LTI launch information from external configuration,
     # if an external configuration is being used.
     if resolved.external:
-        external_config = get_external_config_from_filter({}, lti_config.external_id)
-        config_id = lti_config.external_id.replace(':', '/')
+        # The provider is the one this content authors, not the row's stored copy.
+        external_config = external_config_from_selection(resolved.external_config_id)
+        config_id = resolved.external_config_id.replace(':', '/')
         client_id = external_config.get('lti_1p3_client_id')
         deployment_id = external_config.get('lti_1p3_deployment_id', "1")
     else:

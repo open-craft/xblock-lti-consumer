@@ -94,6 +94,40 @@ def external_registration_identity(external_config):
     )
 
 
+def external_config_from_selection(external_config_id):
+    """Return the provider configuration the authored external selection names.
+
+    The selection is the block's own external reference, published with the content. The
+    placement row's stored copy is never read: nothing keeps it current. A blank selection is
+    a typed failure, never a read of every configuration.
+    """
+    if not external_config_id:
+        raise ReusableConfigurationUnavailable(
+            "This placement has no external configuration ID."
+        )
+    return get_external_config_from_filter({}, external_config_id)
+
+
+def authored_external_version(external_config_id, authored_fallback=None, context=None):
+    """Return the LTI version an external placement serves, without raising.
+
+    The provider's own version wins. A provider that omits it, or that cannot be read, leaves
+    the block's authored lti_version, which is the fallback the runtime used to keep on the
+    placement row. A blank selection reads no configuration at all.
+
+    context is the filter context. A runtime read passes none, matching the consumer build; an
+    authoring read passes the block's course key, which is the context Studio has always used.
+    """
+    if not external_config_id:
+        return authored_fallback
+    try:
+        external = get_external_config_from_filter(context or {}, external_config_id)
+    except Exception:  # pylint: disable=broad-except
+        log.exception("Failed to resolve the external version of %s", external_config_id)
+        return authored_fallback
+    return external.get('version') or authored_fallback
+
+
 class _Lti13Settings(NamedTuple):
     """LTI 1.3 launch, redirect and Advantage settings read from one stored source."""
 
@@ -787,7 +821,11 @@ class LtiConfiguration(models.Model):
     @cached_property
     def external_config(self):
         """
-        Return the external reusable configuration.
+        Return the provider configuration this row's stored external ID names.
+
+        Row-only compatibility read: launches, tokens and placement-addressed callbacks select
+        the provider from the authored, published reference instead, because nothing keeps
+        this column current. Kept for callers that already hold a row and no content.
         """
         if not self.external_id:
             raise ReusableConfigurationUnavailable(
@@ -798,7 +836,8 @@ class LtiConfiguration(models.Model):
     def get_external_version(self):
         """Return the LTI version an external configuration supplies.
 
-        The stored version is the fallback for a provider that omits one.
+        Row-only compatibility read, with the row's stored version as the historical fallback
+        for a provider that omits one. Runtime reads use the authored selection's version.
         """
         return self.external_config.get('version') or self.version
 
@@ -815,14 +854,16 @@ class LtiConfiguration(models.Model):
             configuration.lti_1p1_client_secret,
         )
 
-    def _get_external_consumer(self, *, seed_declarative_line_item=True):
-        """Return the consumer an external configuration owns.
+    def _get_external_consumer(self, resolved, *, seed_declarative_line_item=True):
+        """Return the consumer the authored external selection of one placement owns.
 
-        The provider supplies the version, identity and launch settings. No registration, passport
-        row or derived foreign key is read.
+        The provider the authored reference names supplies the version, identity and launch
+        settings. A provider that omits its version leaves the version this branch resolves, the
+        block's own authored lti_version. No registration, passport row, derived foreign key or
+        stored external ID is read.
         """
-        external = self.external_config
-        version = self.get_external_version()
+        external = external_config_from_selection(resolved.external_config_id)
+        version = external.get('version') or resolved.version
         if version == self.LTI_1P1:
             return LtiConsumer1p1(
                 external.get("lti_1p1_launch_url"),
@@ -834,7 +875,7 @@ class LtiConfiguration(models.Model):
                 f"LTI configuration {self.config_id} has no usable external LTI version."
             )
 
-        settings = self._lti_1p3_external_settings()
+        settings = self._lti_1p3_external_settings(external)
         identity = external_registration_identity(external)
         if identity.deployment_id is None:
             # A placement keeps the historical single-deployment default.
@@ -856,7 +897,9 @@ class LtiConfiguration(models.Model):
         supplies its own.
         """
         if resolved.external:
-            return self._lti_1p3_external_settings()
+            return self._lti_1p3_external_settings(
+                external_config_from_selection(resolved.external_config_id),
+            )
         configuration = resolved.configuration
         launch_url = resolved.settings['lti_1p3_launch_url']
         return _Lti13Settings(
@@ -873,11 +916,13 @@ class LtiConfiguration(models.Model):
             nrps_enabled=configuration.lti_advantage_enable_nrps,
         )
 
-    def _lti_1p3_external_settings(self):
+    @staticmethod
+    def _lti_1p3_external_settings(external):
+        """Return the launch settings one provider payload supplies.
+
+        Pure: the caller fetches the provider once and reuses it for the version, identity and
+        settings of the build.
         """
-        Return the launch settings an external configuration supplies.
-        """
-        external = self.external_config
         return _Lti13Settings(
             oidc_url=external.get('lti_1p3_oidc_url'),
             launch_url=external.get('lti_1p3_launch_url'),
@@ -1057,13 +1102,18 @@ class LtiConfiguration(models.Model):
         """Return the consumer for one resolved placement.
 
         resolved is the caller branch's resolution: published for learners and service callbacks,
-        draft for Studio preview. No stored selection, passport row, derived foreign key or block
-        field is read, so a placement without a usable selection, registration or version cannot
-        be served. seed_declarative_line_item is False when the published callbacks do not serve
-        the caller's branch, so a preview never creates the shared declarative LineItem.
+        draft for Studio preview. No stored selection, passport row or derived foreign key is
+        read, so a placement without a usable selection, registration or version cannot be
+        served; an external placement builds from the authored reference its resolution carries
+        and the provider that reference names. seed_declarative_line_item is False when the
+        published callbacks do not serve the caller's branch, so a preview never creates the
+        shared declarative LineItem.
         """
         if resolved.external:
-            return self._get_external_consumer(seed_declarative_line_item=seed_declarative_line_item)
+            return self._get_external_consumer(
+                resolved,
+                seed_declarative_line_item=seed_declarative_line_item,
+            )
         if resolved.version == self.LTI_1P1:
             return self._get_lti_1p1_consumer(resolved)
         return self._get_lti_1p3_consumer(

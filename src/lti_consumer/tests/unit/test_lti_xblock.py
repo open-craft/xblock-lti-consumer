@@ -28,6 +28,7 @@ from lti_consumer.fields import read_authored
 from lti_consumer.data import Lti1p3LaunchData
 from lti_consumer.lti_1p1.consumer import LtiConsumer1p1
 from lti_consumer.exceptions import LtiError
+from lti_consumer.lti_1p3.consumer import LtiAdvantageConsumer
 from lti_consumer.lti_1p3.tests.utils import create_jwt
 from lti_consumer.lti_xblock import (
     LTI_1P3_LAUNCH_UNAVAILABLE,
@@ -163,37 +164,43 @@ class TestGetEffectiveLtiVersion(TestLtiConsumerXBlock):
         self.xblock.external_config = "test-plugin:test-id"
         self.xblock.lti_version = "lti_1p1"
 
-        with patch("lti_consumer.lti_xblock.get_external_config_from_filter") as mock_filter:
+        with patch("lti_consumer.models.get_external_config_from_filter") as mock_filter:
             mock_filter.return_value = {"version": "lti_1p3"}
             self.assertEqual(self.xblock.get_resolved_lti_version(), "lti_1p3")
-            mock_filter.assert_called_once()
+            # An authoring read keeps the course context Studio has always passed.
+            mock_filter.assert_called_once_with(
+                {"course_key": self.xblock.scope_ids.usage_id.context_key},
+                "test-plugin:test-id",
+            )
 
-    def test_returns_none_when_external_config_has_no_version(self):
+    def test_falls_back_to_the_authored_version_when_the_provider_omits_one(self):
         """
-        An external configuration without a "version" key resolves no version.
+        An external configuration without a "version" key leaves the block's lti_version.
 
-        The block's own lti_version is never a source, so there is nothing to fall back to.
+        That authored value is the fallback the runtime dispatches with, so Studio and the
+        built tool report the same version.
         """
         self.xblock.config_type = "external"
         self.xblock.external_config = "test-plugin:test-id"
         self.xblock.lti_version = "lti_1p1"
 
-        with patch("lti_consumer.lti_xblock.get_external_config_from_filter") as mock_filter:
+        with patch("lti_consumer.models.get_external_config_from_filter") as mock_filter:
             mock_filter.return_value = {"lti_1p3_client_id": "test"}
-            self.assertIsNone(self.xblock.get_resolved_lti_version())
+            self.assertEqual(self.xblock.get_resolved_lti_version(), "lti_1p1")
 
-    def test_returns_none_on_filter_exception(self):
+    def test_a_provider_that_cannot_be_read_falls_back_to_the_authored_version(self):
         """
-        When get_external_config_from_filter raises, no version is reported instead of
-        falling back to the block's own lti_version.
+        A provider lookup failure reports the authored version instead of raising.
+
+        The build that needs the provider still fails closed on its own read.
         """
         self.xblock.config_type = "external"
         self.xblock.external_config = "test-plugin:test-id"
         self.xblock.lti_version = "lti_1p1"
 
-        with patch("lti_consumer.lti_xblock.get_external_config_from_filter") as mock_filter:
+        with patch("lti_consumer.models.get_external_config_from_filter") as mock_filter:
             mock_filter.side_effect = Exception("Filter service unavailable")
-            self.assertIsNone(self.xblock.get_resolved_lti_version())
+            self.assertEqual(self.xblock.get_resolved_lti_version(), "lti_1p1")
 
     def test_returns_the_selected_registration_version(self):
         """
@@ -1409,38 +1416,104 @@ class TestExternalPresentation(TestLtiConsumerXBlock):
             external_id='test:external',
         )
 
-    def test_a_provider_that_omits_its_version_uses_the_placement_row_version(self):
+    def test_a_provider_that_omits_its_version_uses_the_authored_version_not_the_row(self):
         """
-        Dispatch and the built tool agree on the provider version's historical fallback.
+        Dispatch and the built tool agree on the authored fallback, never the stored column.
 
-        A provider that omits its version leaves the stored placement version as the single
+        A provider that omits its version leaves the block's own lti_version as the single
         source, so the rendered launch control is the one the consumer actually serves.
         """
         externals = {key: value for key, value in self.externals.items() if key != 'version'}
+        # The stored column is stale and nothing keeps it current.
+        LtiConfiguration.objects.filter(location=self.xblock.scope_ids.usage_id).update(
+            version=LtiConfiguration.LTI_1P3,
+        )
 
         with patch(
-            'lti_consumer.lti_xblock.get_external_config_from_filter',
-            return_value=externals,
-        ), patch(
             'lti_consumer.models.get_external_config_from_filter',
             return_value=externals,
         ):
             snapshot = self.xblock._get_branch_snapshot()  # pylint: disable=protected-access
             one_one = self.xblock._get_branch_snapshot(expected_version='lti_1p1')  # pylint: disable=protected-access
+            one_three = self.xblock._get_branch_snapshot(expected_version='lti_1p3')  # pylint: disable=protected-access
             context = self.xblock._get_context_for_template(snapshot)  # pylint: disable=protected-access
 
         self.assertIsNotNone(one_one)
+        self.assertIsNone(one_three)
         self.assertEqual(snapshot.resolved.version, LtiConfiguration.LTI_1P1)
         self.assertIsInstance(snapshot.consumer, LtiConsumer1p1)
         self.assertEqual(snapshot.consumer.lti_launch_url, 'http://external.example/launch')
         self.assertEqual(context['lti_version'], LtiConfiguration.LTI_1P1)
         self.assertEqual(context['launch_url'], 'http://external.example/launch')
 
-    def test_a_row_without_an_external_id_renders_a_denial_without_the_provider(self):
-        """A missing provider ID is a typed denial; the provider filter is never called."""
+    def test_a_provider_that_omits_its_version_dispatches_as_the_authored_version(self):
+        """
+        An unversioned 1.3 provider dispatches as 1.3 because the block authors that.
+
+        The placement row is created with the model default, so its stale 'lti_1p1' column
+        used to send an unversioned LTI 1.3 provider's launch to an LTI 1.1 tool.
+        """
+        externals = {
+            'lti_1p3_client_id': 'external-client-id',
+            'lti_1p3_launch_url': 'http://external.example/launch',
+            'lti_1p3_oidc_url': 'http://external.example/oidc',
+            'lti_1p3_private_key': RSA.generate(1024).export_key('PEM').decode(),
+            'lti_1p3_private_key_id': 'external-key-id',
+            'lti_1p3_tool_keyset_url': 'http://external.example/keyset',
+        }
+        self.xblock.lti_version = LtiConfiguration.LTI_1P3
         placement = LtiConfiguration.objects.get(location=self.xblock.scope_ids.usage_id)
-        placement.external_id = None
-        placement.save()
+        self.assertEqual(placement.version, LtiConfiguration.LTI_1P1)
+
+        with patch(
+            'lti_consumer.models.get_external_config_from_filter',
+            return_value=externals,
+        ), patch(
+            'lti_consumer.models.external_multiple_launch_urls_enabled',
+            return_value=False,
+        ):
+            snapshot = self.xblock._get_branch_snapshot(  # pylint: disable=protected-access
+                expected_version=LtiConfiguration.LTI_1P3,
+            )
+
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(snapshot.resolved.version, LtiConfiguration.LTI_1P3)
+        self.assertIsInstance(snapshot.consumer, LtiAdvantageConsumer)
+
+    def test_a_launch_uses_the_authored_provider_not_the_placement_row(self):
+        """
+        The provider this content authors is the one a learner launch addresses.
+
+        The row's stored ID is a copy nothing keeps current, so it cannot redirect the launch
+        to another tool.
+        """
+        self.xblock.external_config = 'authored:provider'
+        LtiConfiguration.objects.filter(location=self.xblock.scope_ids.usage_id).update(
+            external_id='stale:provider',
+        )
+        providers = {
+            'authored:provider': dict(self.externals, lti_1p1_launch_url='http://authored.example/launch'),
+            'stale:provider': dict(self.externals, lti_1p1_launch_url='http://stale.example/launch'),
+        }
+
+        with patch(
+            'lti_consumer.models.get_external_config_from_filter',
+            side_effect=lambda context, config_id: providers.get(config_id, {}),
+        ) as provider:
+            snapshot = self.xblock._get_branch_snapshot()  # pylint: disable=protected-access
+            context = self.xblock._get_context_for_template(snapshot)  # pylint: disable=protected-access
+
+        self.assertTrue(provider.call_args_list)
+        self.assertTrue(
+            all(call.args == ({}, 'authored:provider') for call in provider.call_args_list),
+        )
+        self.assertIsInstance(snapshot.consumer, LtiConsumer1p1)
+        self.assertEqual(snapshot.consumer.lti_launch_url, 'http://authored.example/launch')
+        self.assertEqual(context['launch_url'], 'http://authored.example/launch')
+
+    def test_a_placement_without_an_authored_external_id_renders_a_denial_without_the_provider(self):
+        """A missing authored provider ID is a typed denial; the row's copy does not fill in."""
+        self.xblock.external_config = ''
 
         with patch('lti_consumer.models.get_external_config_from_filter') as provider:
             fragment = self.xblock.student_view({})
@@ -1453,9 +1526,6 @@ class TestExternalPresentation(TestLtiConsumerXBlock):
         externals = dict(self.externals, version='lti_2p0')
 
         with patch(
-            'lti_consumer.lti_xblock.get_external_config_from_filter',
-            return_value=externals,
-        ), patch(
             'lti_consumer.models.get_external_config_from_filter',
             return_value=externals,
         ):
@@ -1493,9 +1563,6 @@ class TestExternalPresentation(TestLtiConsumerXBlock):
         self.xblock.button_text = 'Block button'
 
         with patch(
-            'lti_consumer.lti_xblock.get_external_config_from_filter',
-            return_value=self.externals,
-        ), patch(
             'lti_consumer.models.get_external_config_from_filter',
             return_value=self.externals,
         ):
@@ -2417,6 +2484,57 @@ class TestOutcomeServiceHandler(TestLtiConsumerXBlock):
         resolve_mock.assert_called_once()
         get_lti_consumer.assert_not_called()
 
+    def test_the_outcome_callback_uses_the_published_selection_not_the_draft(self):
+        """
+        Basic Outcomes answers from the published branch, never a draft selection.
+
+        A preview or a draft-preferred host hands this handler a draft block. A tool signs
+        with the credentials the published placement shows, so the draft's provider must not
+        be the one that verifies the request. The result service shares this resolution.
+        """
+        LtiConfiguration.objects.filter(location=self.xblock.scope_ids.usage_id).delete()
+        self.xblock.config_type = 'external'
+        self.xblock.external_config = 'draft:provider'
+        self.xblock.reusable_configuration_id = ''
+        LtiConfiguration.objects.create(
+            location=self.xblock.scope_ids.usage_id,
+            version=LtiConfiguration.LTI_1P1,
+            config_store=LtiConfiguration.CONFIG_EXTERNAL,
+            external_id='draft:provider',
+        )
+        published = make_xblock('lti_consumer', LtiConsumerXBlock, {})
+        published.config_type = 'external'
+        published.external_config = 'published:provider'
+        providers = {
+            'published:provider': {
+                'lti_1p1_launch_url': 'http://published.example/launch',
+                'lti_1p1_client_key': 'published-key',
+                'lti_1p1_client_secret': 'published-secret',
+            },
+            'draft:provider': {
+                'lti_1p1_launch_url': 'http://draft.example/launch',
+                'lti_1p1_client_key': 'draft-key',
+                'lti_1p1_client_secret': 'draft-secret',
+            },
+        }
+        self._published_block_patch.return_value = published
+
+        with patch(
+            'lti_consumer.models.get_external_config_from_filter',
+            side_effect=lambda context, config_id: providers.get(config_id, {}),
+        ) as provider, patch('lti_consumer.lti_xblock.OutcomeService') as outcome_service:
+            outcome_service.return_value.handle_request.return_value = ''
+            response = self.xblock.outcome_service_handler(make_request('', 'POST'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(provider.call_args_list)
+        self.assertTrue(
+            all(call.args == ({}, 'published:provider') for call in provider.call_args_list),
+        )
+        consumer = outcome_service.call_args.args[1]
+        self.assertEqual(consumer.oauth_key, 'published-key')
+        self.assertEqual(consumer.oauth_secret, 'published-secret')
+
 
 class TestResultServiceHandler(TestLtiConsumerXBlock):
     """
@@ -2892,7 +3010,7 @@ class TestMaxScore(TestLtiConsumerXBlock):
         self.xblock.has_score = True
         self.xblock.weight = 3
 
-        with patch('lti_consumer.lti_xblock.get_external_config_from_filter') as provider, \
+        with patch('lti_consumer.models.get_external_config_from_filter') as provider, \
                 CaptureQueriesContext(connection) as captured:
             self.assertEqual(self.xblock.max_score(), 3)
 
@@ -2956,7 +3074,7 @@ class TestResolvedGradingFields(TestLtiConsumerXBlock):
         self.xblock.has_score = True
         self.xblock.weight = 3
 
-        with patch('lti_consumer.lti_xblock.get_external_config_from_filter') as provider, \
+        with patch('lti_consumer.models.get_external_config_from_filter') as provider, \
                 self.assertNumQueries(0):
             self.assertIs(self.xblock.has_score, True)
             self.assertEqual(self.xblock.weight, 3.0)
@@ -3025,7 +3143,7 @@ class TestResolvedGradingFields(TestLtiConsumerXBlock):
         resolved = resolve(self.xblock)
 
         with patch('lti_consumer.resolver.resolve') as resolver, \
-                patch('lti_consumer.lti_xblock.get_external_config_from_filter') as provider:
+                patch('lti_consumer.models.get_external_config_from_filter') as provider:
             self.assertEqual(self.xblock.max_score(resolved), 3)
             self.assertIs(self.xblock._get_effective_setting(resolved, 'has_score'), True)  # pylint: disable=protected-access
             self.assertEqual(self.xblock._get_effective_setting(resolved, 'weight'), 3)  # pylint: disable=protected-access
@@ -3753,7 +3871,7 @@ class TestLtiConsumer1p3XBlock(TestCase):
         self.xblock.external_config = 'test-plugin:test-id'
         self.xblock.lti_version = 'lti_1p1'
 
-        with patch('lti_consumer.lti_xblock.get_external_config_from_filter',
+        with patch('lti_consumer.models.get_external_config_from_filter',
                    return_value={'version': 'lti_1p3'}):
             fragment = self.xblock.studio_view({})
             normalized_content = ' '.join(fragment.content.split())
@@ -3782,7 +3900,7 @@ class TestLtiConsumer1p3XBlock(TestCase):
     def test_studio_view_graceful_on_filter_error(self, mock_get_course_by_id):
         """
         studio_view must not crash when get_external_config_from_filter raises; it reports
-        no effective version instead of falling back to the block's raw lti_version.
+        the block's authored fallback, which is what a launch would dispatch with.
         """
         mock_i18n_service = gettext.NullTranslations()
         mock_i18n_service.ugettext = mock_i18n_service.gettext
@@ -3804,15 +3922,15 @@ class TestLtiConsumer1p3XBlock(TestCase):
         self.xblock.external_config = 'test-plugin:test-id'
         self.xblock.lti_version = 'lti_1p1'
 
-        with patch('lti_consumer.lti_xblock.get_external_config_from_filter') as mock_filter:
+        with patch('lti_consumer.models.get_external_config_from_filter') as mock_filter:
             mock_filter.side_effect = Exception("Filter service unavailable")
             # Must not raise.
             fragment = self.xblock.studio_view({})
 
         # Even with a filter failure the fragment renders. The block's own lti_version is
-        # no longer a source, so no effective version is reported and the raw stored
-        # value stays available for the editor.
-        self.assertIsNone(fragment.json_init_args['effectiveLtiVersion'])
+        # the authored fallback a launch dispatches with, and the raw stored value stays
+        # available for the editor.
+        self.assertEqual(fragment.json_init_args['effectiveLtiVersion'], 'lti_1p1')
         self.assertEqual(fragment.json_init_args['rawLtiVersion'], 'lti_1p1')
 
     @patch('lti_consumer.lti_xblock.LtiConsumerXBlock.get_lti_1p3_launch_data')
@@ -4121,12 +4239,6 @@ class TestLti1p3AccessTokenEndpoint(TestLtiConsumerXBlock):
         placement.save()
 
         with patch(
-            'lti_consumer.lti_xblock.get_external_config_from_filter',
-            return_value=external_config,
-        ), patch(
-            'lti_consumer.api.get_external_config_from_filter',
-            return_value=external_config,
-        ), patch(
             'lti_consumer.models.get_external_config_from_filter',
             return_value=external_config,
         ), patch(

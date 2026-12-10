@@ -1357,41 +1357,36 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
 
         return get_lti_consumer_for_block(self)
 
-    def _with_effective_version(self, resolved):
-        """Return the resolution carrying the version this block's branch reports for authoring.
+    def _with_effective_version(self, resolved, context=None):
+        """Return the resolution carrying the version this block's branch serves.
 
-        A reusable placement's version is already on the resolution. An external placement reports
-        the provider's version, while its runtime dispatch uses the placement-row fallback, so the
-        version and the built tool agree.
+        A reusable placement's version is already on the resolution. An external placement takes
+        the version its authored provider supplies, falling back to the block's own authored
+        lti_version, so the reported version and the built tool agree. context is the provider
+        filter context; a runtime read omits it, matching the consumer build.
         """
         if not resolved.external:
             return resolved
-        return replace(resolved, version=self._get_external_version())
+        # Runtime import, as for every model read in this module.
+        # pylint: disable=import-outside-toplevel
+        from lti_consumer.models import authored_external_version
 
-    def _get_external_version(self):
-        """Return the version an external provider supplies, or None when it supplies none."""
-        if not self.external_config:
-            return None
-        try:
-            config = get_external_config_from_filter(
-                {"course_key": self.scope_ids.usage_id.context_key},
-                self.external_config,
-            )
-        except Exception:  # pylint: disable=broad-except
-            log.exception(
-                "Failed to resolve external config version for config_id=%s",
-                self.external_config,
-            )
-            return None
-
-        return config.get("version")
+        return replace(
+            resolved,
+            version=authored_external_version(
+                resolved.external_config_id,
+                resolved.version,
+                context=context,
+            ),
+        )
 
     def get_resolved_lti_version(self):
         """Return the LTI version this block's branch resolves, or None when it resolves none.
 
-        A reusable placement takes it from its registration, an external one from its provider.
-        The block's own lti_version field is never a source, so an authoring surface gets None
-        rather than an invented version.
+        A reusable placement takes it from its registration, an external one from its provider
+        with the block's authored lti_version as the fallback. The provider is read in this
+        block's course context, which is what the authoring surface has always used. A block
+        that selects nothing gets None rather than an invented version.
         """
         # pylint: disable=import-outside-toplevel
         from lti_consumer.resolver import resolve
@@ -1401,31 +1396,33 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         except PlacementResolutionError:
             return None
 
-        return self._with_effective_version(resolved).version
+        return self._with_effective_version(
+            resolved,
+            context={"course_key": self.scope_ids.usage_id.context_key},
+        ).version
 
-    def _get_branch_snapshot(self, expected_version=None):
-        """Return this action's single caller-branch snapshot, or None for another version.
+    def _get_branch_snapshot(self, expected_version=None, block=None):
+        """Return this action's single branch snapshot, or None for another version.
 
         One action resolves its branch once, so the version, the allowlisted settings and the
         built tool of one request describe the same selection even if it changes concurrently.
-        expected_version gates a version-specific action before a consumer is built: a reusable
-        placement's service row is read after that gate, an external placement's before it,
-        because its provider version falls back to the row's stored version. Resolution failures
-        still raise.
+        expected_version gates a version-specific action before a consumer is built, and an
+        external placement's version is its authored provider's, never the row's. The service row
+        is read only after that gate. Resolution failures still raise.
+
+        block is the branch to resolve when the caller must answer from another one: a tool
+        service callback answers from published content. It defaults to this block, so render,
+        preview and launch paths keep resolving their own branch.
         """
         # pylint: disable=import-outside-toplevel
         from lti_consumer.api import get_placement_configuration
         from lti_consumer.resolver import resolve
 
-        resolved = resolve(self)
-        placement = None
-        if resolved.external:
-            placement = get_placement_configuration(self)
-            resolved = replace(resolved, version=placement.get_external_version())
+        block = self if block is None else block
+        resolved = self._with_effective_version(resolve(block))
         if expected_version is not None and resolved.version != expected_version:
             return None
-        if placement is None:
-            placement = get_placement_configuration(self)
+        placement = get_placement_configuration(self)
         serves_published = (
             resolved.version != 'lti_1p3' or published_branch.serves_published(self, resolved)
         )
@@ -1530,7 +1527,7 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
                 )
             )
         else:
-            context.update(self._get_lti_1p3_author_configuration(snapshot.resolved, snapshot.placement))
+            context.update(self._get_lti_1p3_author_configuration(snapshot.resolved))
 
         # Render template
         fragment.add_content(
@@ -1544,14 +1541,15 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             self._add_launch_unavailable_notice(loader, fragment)
         return fragment
 
-    def _get_lti_1p3_author_configuration(self, resolved, placement):
+    def _get_lti_1p3_author_configuration(self, resolved):
         """Return the registration information an author view shows without a launch.
 
-        Identity and URLs come from the registration or the external provider. Nothing here
-        prepares a preflight URL or caches launch data, so a branch that may not launch still
-        shows an author what to register in the tool.
+        Identity and URLs come from the registration or the external provider this content
+        authors. Nothing here prepares a preflight URL or caches launch data, so a branch that
+        may not launch still shows an author what to register in the tool.
         """
         # pylint: disable=import-outside-toplevel
+        from lti_consumer.models import external_config_from_selection
         from lti_consumer.utils import (
             get_lms_lti_access_token_link,
             get_lms_lti_keyset_link,
@@ -1559,8 +1557,8 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         )
 
         if resolved.external:
-            external_config = placement.external_config
-            config_id = placement.external_id.replace(':', '/')
+            external_config = external_config_from_selection(resolved.external_config_id)
+            config_id = resolved.external_config_id.replace(':', '/')
             client_id = external_config.get('lti_1p3_client_id')
             deployment_id = external_config.get('lti_1p3_deployment_id', '1')
         else:
@@ -1891,15 +1889,29 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         return access_token_endpoint(request, usage_id=str(self.scope_ids.usage_id))
 
     def _get_outcomes_snapshot(self):
-        """Return this request's LTI 1.1 branch snapshot, or None when the branch cannot serve it.
+        """Return the published branch's LTI 1.1 snapshot for this request, or None.
 
-        Basic Outcomes and the result service verify the tool with its LTI 1.1 credentials, and
-        only an LTI 1.1 consumer has them. One resolution decides the version before any consumer
-        is built, so a concurrent selection change cannot hand a 1.3 registration to a 1.1
-        service, and a denial builds nothing.
+        Basic Outcomes and the result service are public tool callbacks, so they answer from
+        published content: a tool signs with the credentials the published placement shows. A
+        preview or a draft-preferred host hands this handler a draft block, whose selection is
+        not authority, so the published branch is resolved explicitly; there is no draft
+        fallback. Both protocols share this one resolution. One resolution decides the version
+        before any consumer is built, so a concurrent selection change cannot hand a 1.3
+        registration to a 1.1 service, and a denial builds nothing.
         """
+        # pylint: disable=import-outside-toplevel
+        from lti_consumer.resolver import load_published_block
+
+        block = self
+        if not published_branch.is_already_published(self):
+            try:
+                block = load_published_block(self.scope_ids.usage_id)
+            except PlacementResolutionError as exc:
+                log.warning("LTI outcomes request denied for %s: %s", self.scope_ids.usage_id, exc)
+                return None
+
         try:
-            snapshot = self._get_branch_snapshot(expected_version='lti_1p1')
+            snapshot = self._get_branch_snapshot(expected_version='lti_1p1', block=block)
         except (PlacementResolutionError, ReusableConfigurationUnavailable) as exc:
             log.warning("LTI outcomes request denied for %s: %s", self.scope_ids.usage_id, exc)
             return None

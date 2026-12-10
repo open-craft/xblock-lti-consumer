@@ -79,7 +79,9 @@ from lti_consumer.models import (
     LtiConfiguration,
     LtiDlContentItem,
     ReusableLtiConfiguration,
+    authored_external_version,
     build_lti_1p3_consumer,
+    external_config_from_selection,
     external_registration_identity,
 )
 from lti_consumer.plugin import compat
@@ -236,12 +238,12 @@ def public_keyset_endpoint(
             usage_key = UsageKey.from_string(usage_id)
             binding = resolve_published_binding(usage_key)
             if binding.external:
-                # An external configuration keeps its own identity source.
-                lti_config = LtiConfiguration.objects.get(location=usage_key)
-                external_config = get_external_config_from_filter({}, lti_config.external_id)
+                # An external configuration keeps its own identity source: the provider this
+                # published content authors, never the placement row's stored copy.
+                external_config = external_config_from_selection(binding.external_config_id)
                 if not external_config:
                     raise ExternalConfigurationNotFound("External LTI configuration not found")
-                version = external_config.get("version")
+                version = external_config.get("version") or binding.version
                 public_jwk = external_config.get("lti_1p3_public_jwk", {})
             else:
                 version = binding.version
@@ -343,11 +345,10 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
         log.warning("LTI launch denied: %s", exc)
         return _render_launch_error(request, str(exc), error_status)
 
-    try:
-        effective_version = lti_config.get_external_version() if resolved.external else resolved.version
-    except ReusableConfigurationUnavailable as exc:
-        log.error("LTI launch denied for %r: %s", lti_config, exc)
-        return _render_launch_error(request, str(exc), HTTP_404_NOT_FOUND)
+    if resolved.external:
+        effective_version = authored_external_version(resolved.external_config_id, resolved.version)
+    else:
+        effective_version = resolved.version
 
     if effective_version is None:
         error_msg = f"The LTI version of the following configuration is unassigned: {lti_config}"
@@ -557,8 +558,9 @@ def access_token_endpoint(  # pylint: disable=too-many-statements
                 raise Http404 from exc
             lti_config = LtiConfiguration.objects.get(location=usage_key)
             if resolved.external:
-                # External configurations keep supplying their own identity.
-                version = lti_config.get_external_version()
+                # External configurations keep supplying their own identity, selected by the
+                # provider reference this published content authors.
+                version = authored_external_version(resolved.external_config_id, resolved.version)
                 lti_consumer = lti_config.get_lti_consumer(resolved)
             else:
                 registration = resolved.configuration

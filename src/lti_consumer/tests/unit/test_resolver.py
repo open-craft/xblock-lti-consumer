@@ -391,6 +391,7 @@ class ResolvePlacementTests(TestCase):
         block = make_block(
             config_type='external',
             external_config='external-configuration-id',
+            lti_version=ReusableLtiConfiguration.LTI_1P3,
             reusable_configuration_id='not-a-uuid',
             placement_overrides={'display_name': 'ignored'},
         )
@@ -400,11 +401,35 @@ class ResolvePlacementTests(TestCase):
 
         self.assertTrue(resolved.external)
         self.assertIsNone(resolved.configuration)
-        self.assertIsNone(resolved.version)
+        # The authored reference and the authored fallback version, with no provider call.
+        self.assertEqual(resolved.external_config_id, 'external-configuration-id')
+        self.assertEqual(resolved.version, ReusableLtiConfiguration.LTI_1P3)
         self.assertEqual(resolved.settings, {})
         status = binding_status(block)
         self.assertIs(status.status, BindingState.OK)
         self.assertIsNone(status.reason)
+
+    def test_an_external_placement_publishes_the_authored_reference_not_a_row(self):
+        """The published binding carries the authored reference and version, not a stored copy."""
+        block = make_block(
+            config_type='external',
+            external_config='authored:provider',
+            lti_version=ReusableLtiConfiguration.LTI_1P3,
+        )
+        LtiConfiguration.objects.create(
+            location=block.scope_ids.usage_id,
+            version=ReusableLtiConfiguration.LTI_1P1,
+            config_store=LtiConfiguration.CONFIG_EXTERNAL,
+            external_id='stale:provider',
+        )
+
+        with patch('lti_consumer.resolver.compat.load_published_xblock', return_value=block):
+            binding = resolve_published_binding(block.scope_ids.usage_id)
+
+        self.assertTrue(binding.external)
+        self.assertIsNone(binding.configuration)
+        self.assertEqual(binding.external_config_id, 'authored:provider')
+        self.assertEqual(binding.version, ReusableLtiConfiguration.LTI_1P3)
 
     def test_resolution_reads_one_registration_and_writes_nothing(self):
         registration = registration_1p3()
