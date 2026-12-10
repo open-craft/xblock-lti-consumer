@@ -4,8 +4,9 @@ A Studio author edits the draft branch, while the launch callback and every serv
 resolve the published branch, so a draft may start a launch only when the published branch
 carries the same authored inputs. The comparison is over authored values: an override
 stored on the draft counts even when it equals the registration default, so a draft storing
-one diverges from a published branch storing none. Nothing here writes, and a published
-branch that cannot be loaded counts as absent.
+one diverges from a published branch storing none. A block already served from the
+published branch is not read again. Nothing here writes; a published branch that cannot be
+loaded counts as absent.
 """
 
 import logging
@@ -23,8 +24,22 @@ PII_SHARING_SELECTIONS = (
 )
 
 
+def is_already_published(block):
+    """Return whether ``block`` is already the published branch this runtime serves."""
+    try:
+        return compat.serves_the_published_branch(block)
+    except Exception:  # pylint: disable=broad-except
+        log.warning(
+            "Could not read the modulestore branch setting; treating this branch as a draft.",
+            exc_info=True,
+        )
+        return False
+
+
 def serves_published(block, resolved):
-    """Return whether the published branch of block carries the same authored launch inputs."""
+    """Return whether the published branch of ``block`` carries the same authored launch inputs."""
+    if is_already_published(block):
+        return True
     try:
         published = compat.load_published_xblock(block.scope_ids.usage_id)
     except Exception:  # pylint: disable=broad-except

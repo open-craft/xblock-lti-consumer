@@ -17,7 +17,9 @@ To enable LTI Proctoring features, you need to set the **Enable LTI Proctoring S
 To start an LTI 1.3 launch with the ``LtiStartProctoring`` or ``LtiEndAssessment`` LTI message, you need to call
 the ``get_lti_1p3_launch_start_url`` Python API function with the appropriate arguments. You will need to make a request against the URL
 returned by this function. The ``launch_data`` argument will contain all data necessary for the LTI 1.3 launch. The
-``launch_data`` argument must be an instance of the ``Lti1p3LaunchData`` data class. In order to support the proctoring
+``launch_data`` argument must be an instance of the ``Lti1p3LaunchData`` data class. Without an explicit
+resolution, the function resolves the placement's published branch; a location-less row or a block with no
+published version is not supported and fails with ``MissingPublishedBlock``. In order to support the proctoring
 features, you must also supply a value for the ``proctoring_launch_data`` field of the ``Lti1p3LaunchData`` class. The
 ``proctoring_launch_data`` argument must be an instance of the ``Lti1p3ProctoringLaunchData`` class.
 

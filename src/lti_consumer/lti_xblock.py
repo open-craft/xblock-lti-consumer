@@ -79,6 +79,7 @@ except ModuleNotFoundError:  # For backward compatibility with releases older th
 from . import published_branch
 from .data import Lti1p3LaunchData
 from .exceptions import LtiError, PlacementResolutionError, ReusableConfigurationUnavailable
+from .fields import ResolvedGradingSwitch, ResolvedGradingWeight, declared_field, read_authored
 from .filters import get_external_config_from_filter
 from .lti_1p1.consumer import LTI_PARAMETERS, LtiConsumer1p1, parse_result_json
 from .lti_1p1.oauth import log_authorization_header
@@ -184,6 +185,28 @@ def launch_error_response(error_msg, status_code):
     )
     return Response(template, status=status_code, content_type='text/html')
 
+
+# Legacy author-editable fields a reusable placement's registration owns. The resolver takes
+# these from the registration defaults plus the placement's explicit overrides, so the block's
+# own copies change nothing at launch. They remain a compatibility read interface for the
+# cutover and for external placements.
+REGISTRATION_OWNED_FIELDS = (
+    # LTI version and the LTI 1.3 connection settings the registration carries.
+    'lti_version',
+    'lti_1p3_launch_url', 'lti_1p3_redirect_uris', 'lti_1p3_oidc_url',
+    'lti_1p3_tool_key_mode', 'lti_1p3_tool_keyset_url', 'lti_1p3_tool_public_key',
+    'lti_1p3_enable_nrps',
+    'lti_advantage_deep_linking_enabled', 'lti_advantage_deep_linking_launch_url',
+    'lti_advantage_ags_mode',
+    # The 1.1 launch URL and the allowlisted presentation and grading fields, which a
+    # placement authors as placement_overrides.
+    'launch_url',
+    'custom_parameters', 'launch_target', 'button_text', 'inline_height', 'modal_height',
+    'modal_width', 'has_score', 'weight', 'hide_launch', 'accept_grades_past_due',
+    'enable_processors',
+    # The registration's PII sharing selections.
+    'ask_to_send_username', 'ask_to_send_full_name', 'ask_to_send_email',
+)
 
 PLACEMENT_PRESENTATION_FIELDS = (
     'display_name',
@@ -647,13 +670,13 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         default=80,
         scope=Scope.settings
     )
-    has_score = Boolean(
+    has_score = ResolvedGradingSwitch(
         display_name=_("This activity is graded"),
         help=_("Enable this if the tool sends a numeric score back to Open edX."),
         default=False,
         scope=Scope.settings
     )
-    weight = Float(
+    weight = ResolvedGradingWeight(
         display_name=_("Grade Weight"),
         help=_(
             "Enter the maximum number of points for this component."
@@ -923,6 +946,17 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             for _, config_field in published_branch.PII_SHARING_SELECTIONS
         )
 
+    def _selects_a_registration(self):
+        """Return whether this placement takes its settings from a selected registration.
+
+        An external placement keeps its own mode and authors those settings itself, and a
+        block with no selection yet is not reusable content: its fields stay visible until
+        the deferred Studio picker names a registration.
+        """
+        if self.config_type == 'external':
+            return False
+        return bool(str(self.reusable_configuration_id or '').strip())
+
     @property
     def editable_fields(self):
         """
@@ -941,7 +975,8 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         field.
 
         Fields that are potentially filtered out include "config_type", "external_config", "ask_to_send_username",
-        "ask_to_send_full_name", and "ask_to_send_email".
+        "ask_to_send_full_name", and "ask_to_send_email". A reusable placement also hides the fields its
+        registration owns, since editing the block's copies changes nothing.
         """
         editable_fields = self.editable_field_names
         noneditable_fields = []
@@ -968,6 +1003,12 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
                 'ask_to_send_email',
                 'description',
             ])
+
+        if self._selects_a_registration():
+            # These come from the registration, so the block's own copies would invite edits
+            # that change nothing. Selecting a registration and authoring its overrides is a
+            # later Studio surface.
+            noneditable_fields.extend(REGISTRATION_OWNED_FIELDS)
 
         editable_fields = tuple(
             field
@@ -1417,7 +1458,9 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         only mode that authors these settings itself.
         """
         if resolved.external:
-            return getattr(self, name)
+            # Read storage, not the live field: the live field resolves grading again for a
+            # caller that already resolved this branch.
+            return read_authored(self, name)
         return resolved.settings[name]
 
     @XBlock.json_handler
@@ -2092,7 +2135,8 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         exactly that way. An unusable reusable placement has no authoritative grading
         settings and is reported ungraded instead of falling back to the block's own
         fields. An external placement keeps the block's own grading fields, which is the
-        only mode that authors them.
+        only mode that authors them; storage is read because the live field takes this
+        method's answer and must not re-enter it.
         """
         # pylint: disable=import-outside-toplevel
         from lti_consumer.resolver import resolve
@@ -2104,7 +2148,7 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
                 log.info("No authoritative grading settings for %s: %s", self.scope_ids.usage_id, exc)
                 return None, None
         if resolved.external:
-            return self.has_score, self.weight
+            return read_authored(self, 'has_score'), read_authored(self, 'weight')
         return resolved.settings['has_score'], resolved.settings['weight']
 
     def clear_user_module_score(self, user):
@@ -2433,10 +2477,30 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         return super().parse_xml(node, runtime, keys)
 
     def _add_field(self, node, field_name, field):
-        """Exclude legacy selection and key material in either XML representation."""
-        if field_name in ("lti_1p3_passport_id", "lti_1p3_tool_public_key"):
+        """Write the canonical reference and drop the legacy UUID and key material.
+
+        A stored canonical value wins, blank included; otherwise a stored legacy marker
+        supplies the selection under the canonical attribute name. Neither the stored
+        content nor the legacy field is rewritten.
+        """
+        if field_name == "lti_1p3_passport_id":
+            self._export_legacy_reference(node)
+            return
+        if field_name == "lti_1p3_tool_public_key":
             return
         super()._add_field(node, field_name, field)
+
+    def _export_legacy_reference(self, node):
+        """Write a stored legacy reference as the canonical attribute unless one is stored.
+
+        This mirrors parse_xml: the canonical attribute decides, and the legacy one only
+        fills in for content that has not been converted. No field is assigned.
+        """
+        canonical = declared_field(self, "reusable_configuration_id")
+        if canonical.is_set_on(self):
+            return
+        legacy_reference = read_authored(self, "lti_1p3_passport_id")
+        node.set("reusable_configuration_id", canonical.to_string(legacy_reference))
 
     def index_dictionary(self):
         """

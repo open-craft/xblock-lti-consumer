@@ -13,11 +13,12 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from ccx_keys.locator import CCXLocator
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
 from opaque_keys.edx.locator import CourseLocator, LibraryLocator, LibraryLocatorV2, LibraryUsageLocatorV2
 
 import lti_consumer
 from lti_consumer.plugin import compat
+from lti_consumer.tests.test_utils import fake_modulestore_enum
 
 CMS_MODULE = 'cms.djangoapps.contentstore.views.course'
 AUTH_MODULE = 'common.djangoapps.student.auth'
@@ -213,6 +214,24 @@ class OtherPlatformAdaptersTests(SimpleTestCase):
             self.assertTrue(compat.user_is_course_admin(user, course_key))
         instructor_role.assert_called_once_with(course_key)
         role.has_user.assert_called_once_with(user)
+
+    @override_settings(MODULESTORE_BRANCH="published-only")
+    def test_a_legacy_store_draft_is_not_the_published_branch(self):
+        """The legacy mongo store marks drafts on the item, not the usage key."""
+        published = SimpleNamespace(
+            is_draft=False,
+            scope_ids=SimpleNamespace(usage_id=SimpleNamespace(branch=None)),
+        )
+        # An LMS staff preview can ask for the draft branch while the setting still says
+        # published-only; the normalized published-revision key hides it.
+        draft = SimpleNamespace(
+            is_draft=True,
+            scope_ids=SimpleNamespace(usage_id=SimpleNamespace(branch=None)),
+        )
+
+        with fake_modulestore_enum():
+            self.assertTrue(compat.serves_the_published_branch(published))
+            self.assertFalse(compat.serves_the_published_branch(draft))
 
     def test_a_published_branch_is_read_only_for_a_course_backed_placement(self):
         """A library key or a missing location has no published course branch to read."""

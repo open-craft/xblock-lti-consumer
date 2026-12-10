@@ -21,6 +21,7 @@ from opaque_keys.edx.django.models import CourseKeyField, UsageKeyField
 from opaque_keys.edx.keys import CourseKey
 
 from lti_consumer.exceptions import ReusableConfigurationUnavailable
+from lti_consumer.fields import read_authored
 from lti_consumer.filters import get_external_config_from_filter
 
 # LTI 1.1
@@ -951,20 +952,23 @@ class LtiConfiguration(models.Model):
             if block:
                 default_values = {
                     'resource_id': self.location,
-                    'score_maximum': block.weight,
                     'label': block.display_name,
                 }
+                # The resolved weight wins for a reusable placement. The external fallback
+                # reads storage, because the live field would resolve the placement again
+                # from inside its own consumer build.
+                if placement_settings is not None and 'weight' in placement_settings:
+                    default_values['score_maximum'] = placement_settings['weight']
+                else:
+                    default_values['score_maximum'] = read_authored(block, 'weight')
                 if hasattr(block, 'start'):
                     default_values['start_date_time'] = block.start
 
                 if hasattr(block, 'due'):
                     default_values['end_date_time'] = block.due
 
-                if placement_settings is not None:
-                    if 'weight' in placement_settings:
-                        default_values['score_maximum'] = placement_settings['weight']
-                    if 'display_name' in placement_settings:
-                        default_values['label'] = placement_settings['display_name']
+                if placement_settings is not None and 'display_name' in placement_settings:
+                    default_values['label'] = placement_settings['display_name']
 
                 label_max_length = LtiAgsLineItem._meta.get_field('label').max_length
                 default_values['label'] = str(default_values['label'] or '')[:label_max_length]

@@ -742,6 +742,19 @@ class TestGetLti1p3LaunchInfo(Lti1P3TestCase):
 
         self.assertEqual(launch_info['deployment_id'], "1")
 
+    @patch('lti_consumer.resolver.compat.load_published_xblock')
+    def test_launch_info_without_resolved_resolves_the_published_placement(self, load_published):
+        """The one-argument call resolves the published placement."""
+        configuration = self.make_selected_registration(lti_1p3_client_id='reusable-client-id')
+        self.make_placement_row(config_id=_test_config_id)
+        load_published.return_value = self.xblock
+
+        launch_info = get_lti_1p3_launch_info(self._get_lti_1p3_launch_data())
+
+        load_published.assert_called_once_with(self.location)
+        self.assertEqual(launch_info['client_id'], 'reusable-client-id')
+        self.assertIn(str(configuration.passport_id), launch_info['keyset_url'])
+
     def test_launch_info_never_reads_the_derived_foreign_key(self):
         """A row bound to another registration does not change the reported identity."""
         selected = self.make_selected_registration(lti_1p3_client_id='selected-client-id')

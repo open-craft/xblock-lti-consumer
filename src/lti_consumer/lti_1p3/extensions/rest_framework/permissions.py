@@ -55,8 +55,9 @@ class LtiAgsPermissions(LTIBasePermissions):
         checking the token scopes.
         """
         lti_configuration = request.lti_configuration
-        if lti_configuration.get_lti_advantage_ags_mode(request.lti_resolved) == \
-                lti_configuration.LTI_ADVANTAGE_AGS_DISABLED:
+        if lti_configuration.get_lti_advantage_ags_mode(
+            request.lti_resolved
+        ) == lti_configuration.LTI_ADVANTAGE_AGS_DISABLED:
             return False
         return super().has_permission(request, view)
 

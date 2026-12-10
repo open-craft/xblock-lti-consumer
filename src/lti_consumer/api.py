@@ -96,16 +96,19 @@ def get_lti_consumer(config_id):
     return placement.get_lti_consumer(resolved)
 
 
-def get_lti_1p3_launch_info(launch_data, resolved):
+def get_lti_1p3_launch_info(launch_data, resolved=None):
     """
     Retrieves the Client ID, Keyset URL and other urls used to configure a LTI tool.
 
-    ``resolved`` is the caller branch's resolved placement; the registration it names is
-    the only identity source, so a setup URL never falls back to the derived foreign key or
-    to the retained passport table.
+    When ``resolved`` is supplied, this uses that caller-branch resolution. When it is
+    omitted, it resolves the published placement from ``launch_data.config_id``, as a
+    service callback does. Identity comes from the resolution; the derived foreign key and
+    passport table are not read.
+
+    A location-less row has no published branch and raises ``MissingPublishedBlock``;
+    standalone rows are unsupported.
     """
-    # Retrieve LTI Config and consumer
-    lti_config = get_placement_configuration_by_config_id(launch_data.config_id)
+    lti_config, resolved = _launch_placement(launch_data, resolved)
     lti_consumer = lti_config.get_lti_consumer(resolved)
 
     # Check if deep Linking is available, if so, add some extra context:

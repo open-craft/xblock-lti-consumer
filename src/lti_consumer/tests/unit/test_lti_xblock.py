@@ -22,7 +22,9 @@ from django.utils import timezone
 from jwt.api_jwk import PyJWK, PyJWKSet
 from xblock.validation import Validation
 
+from lti_consumer import published_branch
 from lti_consumer.api import config_id_for_block
+from lti_consumer.fields import read_authored
 from lti_consumer.data import Lti1p3LaunchData
 from lti_consumer.lti_1p1.consumer import LtiConsumer1p1
 from lti_consumer.exceptions import LtiError
@@ -39,6 +41,7 @@ from lti_consumer.tests import test_utils
 from lti_consumer.tests.test_utils import (
     FAKE_USER_ID,
     TestBaseWithPatch,
+    fake_modulestore_enum,
     get_mock_lti_configuration,
     make_jwt_request,
     make_reusable_configuration,
@@ -906,6 +909,46 @@ class TestEditableFields(TestLtiConsumerXBlock):
         self.assertFalse(
             self.are_fields_editable(fields=['ask_to_send_username', 'ask_to_send_full_name', 'ask_to_send_email'])
         )
+
+    def test_a_reusable_placement_hides_the_controls_its_registration_owns(self):
+        """A reusable placement's registration decides these, so the block copies are hidden."""
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P3)
+        self.xblock.runtime.service.return_value = None
+
+        with patch('lti_consumer.api.get_lti_pii_sharing_state_for_course', return_value=True):
+            self.assertFalse(self.are_fields_editable(fields=[
+                'lti_version',
+                'lti_1p3_launch_url', 'lti_1p3_redirect_uris', 'lti_1p3_oidc_url',
+                'lti_1p3_tool_key_mode', 'lti_1p3_tool_keyset_url', 'lti_1p3_tool_public_key',
+                'lti_1p3_enable_nrps',
+                'lti_advantage_deep_linking_enabled', 'lti_advantage_deep_linking_launch_url',
+                'lti_advantage_ags_mode',
+                'launch_url',
+                'custom_parameters', 'launch_target', 'button_text', 'inline_height',
+                'modal_height', 'modal_width', 'has_score', 'weight', 'hide_launch',
+                'accept_grades_past_due', 'enable_processors',
+                'ask_to_send_username', 'ask_to_send_full_name', 'ask_to_send_email',
+            ]))
+            # The fields the block itself still owns stay editable.
+            self.assertTrue(self.are_fields_editable(fields=['display_name', 'description', 'lti_id']))
+
+    def test_an_external_placement_keeps_the_controls_it_authors(self):
+        """External mode authors these settings on the block, so none of them is hidden."""
+        self.xblock.config_type = 'external'
+        self.xblock.runtime.service.return_value = None
+
+        self.assertTrue(self.are_fields_editable(fields=[
+            'lti_1p3_launch_url', 'custom_parameters', 'has_score', 'weight', 'ask_to_send_username',
+        ]))
+
+    def test_a_block_with_no_selection_keeps_the_controls(self):
+        """Nothing is hidden until a registration is selected: the picker is later work."""
+        self.xblock.runtime.service.return_value = None
+        self.assertFalse(self.xblock.reusable_configuration_id)
+
+        self.assertTrue(self.are_fields_editable(fields=[
+            'lti_version', 'lti_1p3_launch_url', 'launch_url', 'has_score', 'weight',
+        ]))
 
     def test_lti_1p3_fields_appear(self):
         """
@@ -1890,6 +1933,48 @@ class TestPublishedBranchConsistency(TestLtiConsumerXBlock):
 
         self.assertEqual(context['weight'], 4)
 
+    def test_an_lms_render_does_not_reload_the_published_branch(self):
+        """The LMS serves published content, so its own branch is not reloaded to compare it."""
+        with override_settings(MODULESTORE_BRANCH='published-only'), \
+                fake_modulestore_enum(), \
+                patch.object(LtiConfiguration, 'get_lti_consumer') as get_lti_consumer:
+            snapshot = self.xblock._get_branch_snapshot()  # pylint: disable=protected-access
+
+        self.assertTrue(snapshot.serves_published)
+        self._published_block_patch.assert_not_called()
+        self.compat.load_published_xblock.assert_not_called()
+        # Seeding still follows the served branch: an LMS render is that branch.
+        self.assertTrue(get_lti_consumer.call_args.kwargs['seed_declarative_line_item'])
+
+    def test_a_studio_preview_still_compares_the_published_branch(self):
+        """Studio loads draft-preferred content, so the gate and the seeding rule stay."""
+        self.serve_published(placement_overrides={})
+        self.xblock.placement_overrides = {'weight': 4}
+
+        with override_settings(MODULESTORE_BRANCH='draft-preferred'), \
+                patch.object(LtiConfiguration, 'get_lti_consumer') as get_lti_consumer:
+            snapshot = self.xblock._get_branch_snapshot()  # pylint: disable=protected-access
+
+        self.assertFalse(snapshot.serves_published)
+        self._published_block_patch.assert_called_once()
+        self.assertFalse(get_lti_consumer.call_args.kwargs['seed_declarative_line_item'])
+
+    def test_a_draft_branch_is_never_treated_as_already_published(self):
+        """A caller that asked for the draft branch keeps the gate, even under the LMS."""
+        draft_usage = self.xblock.scope_ids.usage_id.for_branch('draft-branch')
+        block = Mock(scope_ids=self.xblock.scope_ids._replace(usage_id=draft_usage))
+
+        with override_settings(MODULESTORE_BRANCH='published-only'), fake_modulestore_enum():
+            self.assertFalse(published_branch.is_already_published(block))
+
+    def test_a_mapped_host_is_not_treated_as_already_published(self):
+        """A host that may map to the draft branch keeps the comparison."""
+        with override_settings(
+            MODULESTORE_BRANCH='published-only',
+            HOSTNAME_MODULESTORE_DEFAULT_MAPPINGS={'^preview\\.': 'draft-preferred'},
+        ), fake_modulestore_enum():
+            self.assertFalse(published_branch.is_already_published(self.xblock))
+
 
 @ddt.ddt
 class TestLtiLaunchHandler(TestLtiConsumerXBlock):
@@ -2818,6 +2903,151 @@ class TestMaxScore(TestLtiConsumerXBlock):
 
         provider.assert_not_called()
         self.assertEqual(captured.captured_queries, [])
+
+
+class TestResolvedGradingFields(TestLtiConsumerXBlock):
+    """
+    Grading field reads as edx-platform makes them.
+
+    edx-platform collects has_score and weight by plain attribute access, gates max_score
+    collection on has_score and weights scores by the collected weight. These tests call the
+    same reads on a real block and placement.
+    """
+
+    def test_grading_attribute_reads_are_the_registration_settings(self):
+        """
+        A read answers with the registration's grading settings, not the block's own copies,
+        and resolves settings only.
+        """
+        self.xblock.has_score = False
+        self.xblock.weight = 9.0
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, enable_grading=True, grade_weight=2.5)
+
+        with self.assertNumQueries(1):
+            self.assertTrue(getattr(self.xblock, 'has_score', False))
+        with self.assertNumQueries(1):
+            self.assertEqual(getattr(self.xblock, 'weight', None), 2.5)
+
+        self.assertEqual(self.xblock.max_score(), 2.5)
+
+    def test_the_collection_seam_sees_the_effective_value(self):
+        """
+        edx-platform collects has_score and weight with hasattr() and getattr(), so a grade
+        calculation reads the effective value.
+        """
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, enable_grading=True, grade_weight=2.5)
+
+        collected = {}
+        for field_name in ('has_score', 'weight'):
+            self.assertTrue(hasattr(self.xblock, field_name))
+            collected[field_name] = getattr(self.xblock, field_name)
+
+        self.assertEqual(collected, {'has_score': True, 'weight': 2.5})
+
+    def test_falsy_grading_overrides_are_reported_as_overrides(self):
+        """An explicit override decides by presence: grading off and a zero weight are values."""
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, enable_grading=True, grade_weight=2.5)
+        self.xblock.placement_overrides = {'has_score': False, 'weight': 0}
+        self.xblock.save()
+
+        self.assertIs(self.xblock.has_score, False)
+        self.assertEqual(self.xblock.weight, 0.0)
+        self.assertIsNone(self.xblock.max_score())
+
+    def test_an_external_placement_reads_its_authored_grading_fields(self):
+        """External placements keep their own grading fields, with no provider or database read."""
+        self.xblock.config_type = 'external'
+        self.xblock.external_config = 'test:external'
+        self.xblock.has_score = True
+        self.xblock.weight = 3
+
+        with patch('lti_consumer.lti_xblock.get_external_config_from_filter') as provider, \
+                self.assertNumQueries(0):
+            self.assertIs(self.xblock.has_score, True)
+            self.assertEqual(self.xblock.weight, 3.0)
+
+        provider.assert_not_called()
+
+    def test_an_unbound_placement_reads_not_scorable(self):
+        """A gradebook read of an unbound placement reports not scorable and never raises."""
+        self.xblock.has_score = True
+        self.xblock.weight = 0.5
+
+        self.assertIs(self.xblock.has_score, False)
+        self.assertEqual(self.xblock.weight, 0.0)
+        self.assertIsNone(self.xblock.max_score())
+
+    def test_each_branch_reads_its_own_overrides(self):
+        """Two branches of one placement read their own authored overrides."""
+        _placement, configuration = self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P1,
+            enable_grading=True,
+            grade_weight=5,
+        )
+        self.xblock.placement_overrides = {'has_score': False}
+        self.xblock.save()
+        published = make_xblock('lti_consumer', LtiConsumerXBlock, {})
+        published.reusable_configuration_id = str(configuration.passport_id)
+        published.save()
+
+        self.assertIs(self.xblock.has_score, False)
+        self.assertIs(published.has_score, True)
+        self.assertEqual(published.weight, 5.0)
+
+    def test_a_changed_registration_default_is_read_on_the_next_read(self):
+        """A changed registration default is visible on the next read: nothing is cached."""
+        _placement, configuration = self.bind_placement(
+            version=ReusableLtiConfiguration.LTI_1P1,
+            enable_grading=False,
+            grade_weight=2.5,
+        )
+        self.assertIs(self.xblock.has_score, False)
+        self.assertEqual(self.xblock.weight, 2.5)
+
+        ReusableLtiConfiguration.objects.filter(pk=configuration.pk).update(
+            enable_grading=True,
+            grade_weight=7.0,
+        )
+
+        self.assertIs(self.xblock.has_score, True)
+        self.assertEqual(self.xblock.weight, 7.0)
+        self.assertEqual(self.xblock.max_score(), 7.0)
+
+    def test_a_passed_resolution_is_not_resolved_again(self):
+        """A caller that already resolved its branch costs no further read."""
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, enable_grading=True, grade_weight=2.5)
+        resolved = resolve(self.xblock)
+
+        with self.assertNumQueries(0):
+            self.assertEqual(self.xblock.max_score(resolved), 2.5)
+
+    def test_an_external_branch_is_not_resolved_again(self):
+        """An external snapshot serves grading from the authored fields without resolving."""
+        self.xblock.config_type = 'external'
+        self.xblock.external_config = 'test:external'
+        self.xblock.has_score = True
+        self.xblock.weight = 3
+        resolved = resolve(self.xblock)
+
+        with patch('lti_consumer.resolver.resolve') as resolver, \
+                patch('lti_consumer.lti_xblock.get_external_config_from_filter') as provider:
+            self.assertEqual(self.xblock.max_score(resolved), 3)
+            self.assertIs(self.xblock._get_effective_setting(resolved, 'has_score'), True)  # pylint: disable=protected-access
+            self.assertEqual(self.xblock._get_effective_setting(resolved, 'weight'), 3)  # pylint: disable=protected-access
+
+        resolver.assert_not_called()
+        provider.assert_not_called()
+
+    def test_a_storage_read_keeps_the_authored_value(self):
+        """Storage, export and Studio read the authored value, not the resolved one."""
+        self.xblock.has_score = False
+        self.xblock.weight = 9.0
+        self.bind_placement(version=ReusableLtiConfiguration.LTI_1P1, enable_grading=True, grade_weight=2.5)
+
+        self.assertIs(self.xblock.has_score, True)
+        self.assertEqual(self.xblock.weight, 2.5)
+        self.assertIs(read_authored(self.xblock, 'has_score'), False)
+        self.assertEqual(read_authored(self.xblock, 'weight'), 9.0)
 
 
 class TestSetScore(TestLtiConsumerXBlock):

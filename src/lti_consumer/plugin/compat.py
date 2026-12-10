@@ -139,6 +139,29 @@ def load_published_xblock(location):  # pragma: nocover
         return None
 
 
+def serves_the_published_branch(block):
+    """Return whether this runtime loaded ``block`` from its published branch.
+
+    The LMS runs a published-only modulestore, so the block it loaded is the branch
+    launches and callbacks serve. An explicit draft branch, a Studio preview, a mapped host
+    that may select the draft branch, and an unset or unknown setting all return False. The
+    legacy mongo store records a draft on the item rather than the usage key, so
+    ``is_draft`` is checked too; an LMS staff preview can ask for the draft while the
+    setting still says published-only.
+    """
+    # pylint: disable=import-error,import-outside-toplevel
+    from xmodule.modulestore import ModuleStoreEnum
+
+    if getattr(block, 'is_draft', False):
+        return False
+    usage_id = getattr(getattr(block, 'scope_ids', None), 'usage_id', None)
+    if getattr(usage_id, 'branch', None) == ModuleStoreEnum.BranchName.draft:
+        return False
+    if getattr(settings, 'HOSTNAME_MODULESTORE_DEFAULT_MAPPINGS', None):
+        return False
+    return getattr(settings, 'MODULESTORE_BRANCH', None) == ModuleStoreEnum.Branch.published_only
+
+
 def save_xblock(block):  # pragma: nocover
     """
     Save xblock in modulestore or contentstore.

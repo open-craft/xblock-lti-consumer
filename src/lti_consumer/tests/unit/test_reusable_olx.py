@@ -106,6 +106,40 @@ class TestReusableOlx(SimpleTestCase):
         self.assertNotIn("lti_1p3_passport_id", serialized)
         self.assertNotIn("lti_1p3_tool_public_key", serialized)
 
+    def test_a_stored_legacy_reference_exports_as_the_reference(self):
+        """A block storing only the legacy UUID exports it as the canonical reference."""
+        block = self.parse({})
+        block.lti_1p3_passport_id = LEGACY_REFERENCE
+        block.save()
+        self.assertFalse(block.fields["reusable_configuration_id"].is_set_on(block))
+
+        exported = self.export(block)
+
+        self.assertEqual(exported.get("reusable_configuration_id"), LEGACY_REFERENCE)
+        self.assertNotIn("lti_1p3_passport_id", exported.attrib)
+        # Exporting reads stored content and never rewrites it.
+        self.assertEqual(block.lti_1p3_passport_id, LEGACY_REFERENCE)
+        self.assertEqual(block.reusable_configuration_id, "")
+        self.assertFalse(block.fields["reusable_configuration_id"].is_set_on(block))
+
+        imported = self.parse(dict(exported.attrib))
+        self.assertEqual(imported.reusable_configuration_id, LEGACY_REFERENCE)
+        self.assertFalse(imported.lti_1p3_passport_id)
+
+    def test_a_stored_explicit_blank_reference_wins_over_the_legacy_reference(self):
+        """An explicit canonical blank exports as blank, so the legacy UUID never returns."""
+        block = self.parse({})
+        block.lti_1p3_passport_id = LEGACY_REFERENCE
+        block.reusable_configuration_id = ""
+        block.save()
+
+        exported = self.export(block)
+
+        self.assertEqual(exported.get("reusable_configuration_id"), "")
+        self.assertNotIn("lti_1p3_passport_id", exported.attrib)
+        self.assertEqual(self.parse(dict(exported.attrib)).reusable_configuration_id, "")
+        self.assertFalse(self.parse(dict(exported.attrib)).lti_1p3_passport_id)
+
     @ddt.data(None, {"button_text": None}, {1: "value"}, [])
     def test_invalid_overrides_rejected(self, overrides):
         """None is not inheritance; override maps require string keys."""
@@ -200,3 +234,35 @@ class TestReusableOlx(SimpleTestCase):
         self.assertEqual(imported.placement_overrides, overrides)
         self.assertEqual(imported.reusable_configuration_id, REFERENCE)
         self.assertNotIn("lti_1p3_passport_id", exported.attrib)
+
+    def test_export_writes_the_authored_grading_fields(self):
+        """Export reads content, never the placement resolution, so nothing is materialised."""
+        block = self.parse({"reusable_configuration_id": REFERENCE})
+        block.has_score = True
+        block.weight = 7.5
+        block.save()
+
+        with patch.object(
+            LtiConsumerXBlock,
+            "_get_grading_settings",
+            side_effect=AssertionError("export resolved a grading setting"),
+        ):
+            exported = self.export(block)
+
+        self.assertIs(block.fields["has_score"].from_string(exported.get("has_score")), True)
+        self.assertEqual(block.fields["weight"].from_string(exported.get("weight")), 7.5)
+
+    def test_authored_grading_fields_round_trip_without_resolving(self):
+        """Import and export keep the authored grading values, including explicit falsy ones."""
+        imported = self.parse({
+            "reusable_configuration_id": REFERENCE,
+            "has_score": "False",
+            "weight": "3",
+        })
+        self.assertIs(imported.fields["has_score"].read_from(imported), False)
+        self.assertEqual(imported.fields["weight"].read_from(imported), 3.0)
+
+        exported = self.export(imported)
+
+        self.assertIs(imported.fields["has_score"].from_string(exported.get("has_score")), False)
+        self.assertEqual(imported.fields["weight"].from_string(exported.get("weight")), 3.0)
