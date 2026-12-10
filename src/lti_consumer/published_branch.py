@@ -1,12 +1,9 @@
-"""Decide whether a placement's published branch carries the same authored launch inputs.
+"""Whether a placement's published branch carries the same authored launch inputs.
 
-A Studio author edits the draft branch, while the launch callback and every service callback
-resolve the published branch, so a draft may start a launch only when the published branch
-carries the same authored inputs. The comparison is over authored values: an override
-stored on the draft counts even when it equals the registration default, so a draft storing
-one diverges from a published branch storing none. A block already served from the
-published branch is not read again. Nothing here writes; a published branch that cannot be
-loaded counts as absent.
+A draft may start a launch only when the published branch matches it: same config
+reference, same allowlist overrides, same external fields and PII selections. An
+override stored on the draft counts even when it equals the registration default.
+Reads only. A branch that will not load counts as absent.
 """
 
 import logging
@@ -15,8 +12,7 @@ from lti_consumer.plugin import compat
 
 log = logging.getLogger(__name__)
 
-# The block field that sets a PII sharing selection, paired with the registration field that
-# stores it.
+# Placement PII field paired with the registration field that stores it.
 PII_SHARING_SELECTIONS = (
     ('ask_to_send_username', 'pii_share_username'),
     ('ask_to_send_full_name', 'pii_share_full_name'),
@@ -37,7 +33,7 @@ def is_already_published(block):
 
 
 def serves_published(block, resolved):
-    """Return whether the published branch of ``block`` carries the same authored launch inputs."""
+    """Return whether ``block``'s published branch has the same authored launch inputs."""
     if is_already_published(block):
         return True
     try:

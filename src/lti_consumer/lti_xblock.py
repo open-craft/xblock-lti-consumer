@@ -187,9 +187,9 @@ def launch_error_response(error_msg, status_code):
 
 
 # Legacy author-editable fields a reusable placement's registration owns. The resolver takes
-# these from the registration defaults plus the placement's explicit overrides, so the block's
-# own copies change nothing at launch. They remain a compatibility read interface for the
-# cutover and for external placements.
+# them from the registration defaults plus the placement's explicit overrides, so the block's
+# copies change nothing at launch. They stay readable for the cutover and for external
+# placements.
 REGISTRATION_OWNED_FIELDS = (
     # LTI version and the LTI 1.3 connection settings the registration carries.
     'lti_version',
@@ -259,12 +259,12 @@ class ConfigurationReference(String):
 
 
 def _override_entry_error(key, item):
-    """Return why one authored override entry is not a usable override, or None.
+    """Return why one authored override is not usable, or None.
 
-    Each allowlisted value must have the type its block field declares and satisfy its
-    declared values or bounds; a numeric value must be finite. Values are checked, never
-    coerced: an explicit falsy override (``''``, ``False``, ``0``, ``[]``) is valid and
-    stays as authored, and a key outside the allowlist is inert.
+    Each allowlisted value must match the type its block field declares and satisfy its
+    declared choices or bounds, and a numeric value must be finite. Values are checked, never
+    coerced, so an explicit falsy override ('', False, 0, []) stays as authored. A key outside
+    the allowlist is inert.
     """
     # pylint: disable=import-outside-toplevel
     from lti_consumer.resolver import PLACEMENT_OVERRIDE_ALLOWLIST
@@ -323,10 +323,10 @@ class PlacementOverrides(Dict):
     to_json = enforce_type
 
     def from_json(self, value):
-        """Return the entries of a stored map this placement can serve, without raising.
+        """Return the stored entries this placement can serve, without raising.
 
-        A map persisted before this validation existed is filtered instead of denied: an
-        unusable entry is dropped, so that key inherits the registration default.
+        A map persisted before this validation existed is filtered: an unusable entry is dropped,
+        so that key inherits the registration default.
         """
         if not isinstance(value, dict):
             log.warning("Ignoring a stored placement_overrides value that is not a dictionary.")
@@ -866,12 +866,10 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         return {}
 
     def get_parameter_processors(self, enable_processors=None):
-        """
-        Read the parameter processor functions from the settings and return their functions.
+        """Read the parameter processor functions from the settings and return their functions.
 
-        enable_processors is the caller branch's resolved setting when the caller already
-        resolved it. Without it the block's own field decides, as before: an explicit
-        False, including a placement override, keeps the processors off.
+        enable_processors is the caller branch's resolved setting when the caller already resolved
+        it. Without it the block's own field decides, as before.
         """
         if enable_processors is None:
             enable_processors = self.enable_processors
@@ -888,16 +886,13 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             raise
 
     def get_pii_sharing_enabled(self, resolved=None):
-        """
-        Return whether this XBlock may display its PII fields and transmit learner PII.
+        """Return whether this XBlock may display its PII fields and transmit learner PII.
 
-        A reusable placement reads the course flag directly, without the configuration
-        service: its privacy selections belong to the registration, so they can neither
-        enable sharing for a course nor inherit the service's legacy grandfathering, and a
-        runtime without the service still honours the flag. A reusable placement outside a
-        course, or with no usable selection, shares nothing. An external placement keeps
-        the block's fields and the historical service gate, whose absence allows sharing
-        as before.
+        A reusable placement reads the course flag directly, with no configuration service: its
+        privacy selections belong to the registration, so they inherit no legacy grandfathering
+        and cannot enable sharing for a course. Outside a course, or with no usable selection, it
+        shares nothing. An external placement keeps the historical service gate, whose absence
+        allows sharing as before.
 
         resolved is the caller branch's resolution when the caller already has one.
         """
@@ -921,10 +916,9 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
     def _get_pii_sharing_selections(self, resolved=None):
         """Return this branch's (username, full name, email) sharing selections as booleans.
 
-        A reusable placement's selections are its registration's, so the block's own legacy
-        fields are never read for it. An external placement keeps the block's fields, the
-        only mode that authors them. A reusable placement without a resolution shares
-        nothing, so an unusable selection never unlocks the course gate.
+        A reusable placement reads its registration; an external placement, the only mode that
+        authors them, reads the block's fields. No resolution means no sharing, so an unusable
+        selection never unlocks the course gate.
         """
         if resolved is not None:
             external = resolved.external
@@ -949,9 +943,8 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
     def _selects_a_registration(self):
         """Return whether this placement takes its settings from a selected registration.
 
-        An external placement keeps its own mode and authors those settings itself, and a
-        block with no selection yet is not reusable content: its fields stay visible until
-        the deferred Studio picker names a registration.
+        An external placement authors its own settings, and a block with no selection yet is not
+        reusable content: its fields stay visible until the Studio picker names a registration.
         """
         if self.config_type == 'external':
             return False
@@ -1274,12 +1267,9 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         return self.runtime.handler_url(self, "result_service_handler", thirdparty=True).rstrip('/?')
 
     def _get_prefixed_custom_parameters(self, custom_parameters, display_name):
-        """
-        Return the LTI 1.1 custom parameters one custom-parameter list describes.
+        """Return the LTI 1.1 custom parameters one custom-parameter list describes.
 
-        custom_parameters and display_name are the effective values of the caller's branch:
-        a reusable placement passes its registration's values with its overrides applied,
-        an external placement passes the block's own fields.
+        custom_parameters and display_name are the effective values of the caller's branch.
         """
 
         # parsing custom parameters to dict
@@ -1329,8 +1319,7 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         In this case, we will automatically add `custom_` prefix before this parameters.
         See http://www.imsglobal.org/LTI/v1p1p1/ltiIMGv1p1p1.html#_Toc316828520
 
-        This reads the block's own fields; a launch reads the caller branch's resolved
-        settings and passes them to _get_prefixed_custom_parameters.
+        Reads the block's own fields; a launch passes its resolved settings here.
         """
         return self._get_prefixed_custom_parameters(self.custom_parameters, self.display_name)
 
@@ -1369,11 +1358,11 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         return get_lti_consumer_for_block(self)
 
     def _with_effective_version(self, resolved):
-        """Return the resolution carrying the authoring version this block's branch reports.
+        """Return the resolution carrying the version this block's branch reports for authoring.
 
-        A reusable placement's version is its registration's, already on the resolution. An
-        external placement reports the provider's own version; its runtime dispatch instead
-        uses the placement-row fallback, so the version and the built tool always agree.
+        A reusable placement's version is already on the resolution. An external placement reports
+        the provider's version, while its runtime dispatch uses the placement-row fallback, so the
+        version and the built tool agree.
         """
         if not resolved.external:
             return resolved
@@ -1398,12 +1387,11 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         return config.get("version")
 
     def get_resolved_lti_version(self):
-        """
-        Return the LTI version this block's branch resolves, or None when it resolves none.
+        """Return the LTI version this block's branch resolves, or None when it resolves none.
 
-        A reusable placement takes its version from the selected registration; an external
-        configuration keeps its own provider version. The block's own lti_version field is
-        never a source, and an authoring surface gets None rather than an invented version.
+        A reusable placement takes it from its registration, an external one from its provider.
+        The block's own lti_version field is never a source, so an authoring surface gets None
+        rather than an invented version.
         """
         # pylint: disable=import-outside-toplevel
         from lti_consumer.resolver import resolve
@@ -1418,13 +1406,12 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
     def _get_branch_snapshot(self, expected_version=None):
         """Return this action's single caller-branch snapshot, or None for another version.
 
-        One action resolves its branch once, so the effective version, the allowlisted
-        settings and the built tool of one request all describe the same selection even if
-        that selection changes concurrently. expected_version gates a version-specific
-        action before a consumer is built: a reusable placement's service row is read only
-        after that gate, while an external placement's row is read first, because its
-        provider version falls back to the row's stored version. Resolution failures still
-        raise.
+        One action resolves its branch once, so the version, the allowlisted settings and the
+        built tool of one request describe the same selection even if it changes concurrently.
+        expected_version gates a version-specific action before a consumer is built: a reusable
+        placement's service row is read after that gate, an external placement's before it,
+        because its provider version falls back to the row's stored version. Resolution failures
+        still raise.
         """
         # pylint: disable=import-outside-toplevel
         from lti_consumer.api import get_placement_configuration
@@ -1452,10 +1439,9 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
     def _get_effective_setting(self, resolved, name):
         """Return the effective value of one allowlisted setting for this branch.
 
-        A reusable placement takes the registration's value with the placement's explicit
-        override applied, so an overridden falsy value (an empty list, 0, False or an empty
-        string) stays an override. An external placement keeps the block's own field, the
-        only mode that authors these settings itself.
+        A reusable placement takes the registration's value with an explicit override applied, so
+        an overridden falsy value stays an override. An external placement reads its own block
+        field.
         """
         if resolved.external:
             # Read storage, not the live field: the live field resolves grading again for a
@@ -1520,12 +1506,10 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         return user_data
 
     def _add_author_view(self, context, loader, fragment, snapshot=None):
-        """
-        Adds the "author view" content to the given fragment.
+        """Adds the "author view" content to the given fragment.
 
-        Assumes that the CSS/JS will be added by the caller. snapshot is the caller's
-        single branch resolution when it already has one, so this render never resolves a
-        second, possibly different, selection.
+        Assumes that the CSS/JS will be added by the caller. snapshot is the caller's branch
+        resolution when it has one, so this render never resolves a second selection.
         """
         # Runtime import since this will only run in the
         # Open edX LMS/Studio environments.
@@ -1563,9 +1547,9 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
     def _get_lti_1p3_author_configuration(self, resolved, placement):
         """Return the registration information an author view shows without a launch.
 
-        Identity and URLs come from the resolved registration or the placement's external
-        provider, and nothing here prepares a preflight URL or caches launch data: a branch
-        that may not start a launch still shows an author what to register in the tool.
+        Identity and URLs come from the registration or the external provider. Nothing here
+        prepares a preflight URL or caches launch data, so a branch that may not launch still
+        shows an author what to register in the tool.
         """
         # pylint: disable=import-outside-toplevel
         from lti_consumer.utils import (
@@ -1907,13 +1891,12 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         return access_token_endpoint(request, usage_id=str(self.scope_ids.usage_id))
 
     def _get_outcomes_snapshot(self):
-        """Return this request's LTI 1.1 branch snapshot, or None when the branch is another version.
+        """Return this request's LTI 1.1 branch snapshot, or None when the branch cannot serve it.
 
-        Basic Outcomes and the result service are LTI 1.1 services: they verify the tool
-        with the 1.1 credentials it was registered with, and only an LTI 1.1 consumer has
-        them. The branch is resolved once and that one resolution decides the version
-        before any consumer is built, so a concurrent selection change cannot hand a 1.3
-        registration to a 1.1 service, and a denial builds nothing.
+        Basic Outcomes and the result service verify the tool with its LTI 1.1 credentials, and
+        only an LTI 1.1 consumer has them. One resolution decides the version before any consumer
+        is built, so a concurrent selection change cannot hand a 1.3 registration to a 1.1
+        service, and a denial builds nothing.
         """
         try:
             snapshot = self._get_branch_snapshot(expected_version='lti_1p1')
@@ -2106,22 +2089,18 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         return lti_consumer.put_result()
 
     def max_score(self, resolved=None):
-        """
-        Returns the configured number of possible points for this component.
+        """Returns the configured number of possible points for this component.
 
-        A resolvable reusable placement takes its grading switch and weight from its
-        registration with the placement's explicit overrides applied, so the gradebook and
-        the tool see the same maximum. A gradebook read resolves settings only: it never
-        reads the placement row and never builds a consumer, so it cannot provision
-        anything.
+        A reusable placement takes its grading switch and weight from its registration with
+        explicit overrides applied, so the gradebook and the tool see the same maximum. Settings
+        only: a gradebook read never reads the placement row and never builds a consumer.
 
         Arguments:
-            resolved (ResolvedPlacement): the caller branch's resolution when the caller
-                already has one, so a handler never resolves grading twice.
+            resolved (ResolvedPlacement): the caller branch's resolution when the caller has one
 
         Returns:
-            float: The number of possible points for this component, or None when the
-                placement is ungraded or has no authoritative grading settings
+            float: The number of possible points, or None when the placement is ungraded or has no
+                authoritative grading settings
         """
         has_score, weight = self._get_grading_settings(resolved)
         return weight if has_score else None
@@ -2129,14 +2108,11 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
     def _get_grading_settings(self, resolved=None):
         """Return the (has_score, weight) this block serves, or (None, None) when it has none.
 
-        It resolves settings only, so a gradebook read never looks up the service row,
-        builds a consumer or provisions AGS. An explicit override decides on presence, not
-        truthiness, so a placement that turns grading off or sets a zero weight is graded
-        exactly that way. An unusable reusable placement has no authoritative grading
-        settings and is reported ungraded instead of falling back to the block's own
-        fields. An external placement keeps the block's own grading fields, which is the
-        only mode that authors them; storage is read because the live field takes this
-        method's answer and must not re-enter it.
+        Settings only: this never reads the service row, builds a consumer or provisions AGS. An
+        override decides on presence, not truthiness, so grading turned off or a zero weight stays
+        that way. An unusable reusable placement reports ungraded instead of falling back to the
+        block's fields. An external placement reads its own block fields from storage, because the
+        live field takes this answer and must not re-enter it.
         """
         # pylint: disable=import-outside-toplevel
         from lti_consumer.resolver import resolve
@@ -2197,12 +2173,11 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         self.score_comment = comment
 
     def _get_lti_launch_url(self, consumer, version=None) -> str:
-        """
-        Return the LTI 1.1 launch URL the resolved registration and its overrides describe.
+        """Return the LTI 1.1 launch URL the resolved registration and its overrides describe.
 
-        The block's own launch_url field is not a source. The lti_launch_url property only
-        exists on the LtiConsumer1p1, so it is read on that consumer class only. version is
-        the caller's snapshot version when it already resolved one.
+        The block's launch_url field is not a source. lti_launch_url exists only on LtiConsumer1p1,
+        so it is read on that consumer only. version is the caller's snapshot version when it has
+        one.
         """
         if version is None:
             version = self.get_resolved_lti_version()
@@ -2212,15 +2187,13 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         return ''
 
     def get_lti_1p3_custom_parameters(self, resolved=None):
-        """
-        Parses XBlock custom_parameters field values to use on LTI 1.3 launch data.
+        """Parses XBlock custom_parameters field values to use on LTI 1.3 launch data.
         This allows us to transform the list items on the custom_parameters field into a dictionary of
         custom parameters, it will also resolve any dynamic custom parameter present on the field.
 
-        resolved is the caller branch's resolution when the caller already has one: the
-        custom-parameter list and the processor switch are then that branch's effective
-        values, and an explicit empty list or disabled switch stays exactly that. Without
-        it the block's own fields decide, as before.
+        resolved is the caller branch's resolution when the caller has one: the list and the
+        processor switch are then that branch's effective values, and an explicit empty list or
+        disabled switch stays that way. Without it the block's own fields decide.
 
         Returns:
             dict: Parsed custom_parameters dictionary
@@ -2258,12 +2231,11 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         return custom_parameters
 
     def get_lti_1p3_launch_data(self, resolved=None, config_id=None):
-        """
-        Return an instance of Lti1p3LaunchData, containing necessary data for an LTI 1.3 launch.
+        """Return an instance of Lti1p3LaunchData, containing necessary data for an LTI 1.3 launch.
 
-        resolved and config_id are the caller's single branch snapshot when it already has
-        one, so one launch describes one selection. Without them this resolves the caller's
-        branch and reads the placement row itself.
+        resolved and config_id are the caller's branch snapshot when it has one, so one launch
+        describes one selection. Without them this resolves the branch and reads the placement row
+        itself.
         """
         # Runtime import since this will only run in the
         # Open edX LMS/Studio environments.
@@ -2326,11 +2298,10 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         ])
 
     def _get_lti_block_launch_handler(self, snapshot):
-        """
-        Return the LTI block launch handler for one branch snapshot.
+        """Return the LTI block launch handler for one branch snapshot.
 
-        The snapshot carries the version and the placement the form URL must address, so the
-        handler never resolves a second selection for the same render.
+        The snapshot carries the version and the placement the form URL must address, so this
+        render never resolves a second selection.
         """
         if snapshot.resolved.version == 'lti_1p1':
             return self.runtime.handler_url(self, 'lti_launch_handler').rstrip('/?')
@@ -2346,12 +2317,11 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         return get_lti_1p3_content_url(launch_data, snapshot.resolved)
 
     def _get_lti_1p3_launch_url(self, consumer, version=None):
-        """
-        Return the LTI 1.3 launch URL the resolved registration and its overrides describe.
+        """Return the LTI 1.3 launch URL the resolved registration and its overrides describe.
 
-        The block's own lti_1p3_launch_url field is not a source: the registration owns the
-        default and an explicit placement override may replace it. version is the caller's
-        snapshot version when it already resolved one.
+        The block's lti_1p3_launch_url field is not a source: the registration owns the default and
+        an explicit placement override may replace it. version is the caller's snapshot version
+        when it has one.
         """
         if version is None:
             version = self.get_resolved_lti_version()
@@ -2363,11 +2333,9 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
     def _get_presentation_settings(self, resolved):
         """Return the allowlisted presentation values this branch renders, keyed by field name.
 
-        A reusable placement renders the registration's values with the placement's own
-        explicit overrides applied, so an override that hides the tool, turns grading off,
-        sets a zero weight or empties the button text is rendered exactly that way. An
-        external placement keeps the block's own presentation fields, the only mode that
-        authors them itself.
+        A reusable placement renders the registration's values with explicit overrides applied, so
+        a hidden launch, grading off, a zero weight or an empty button text renders as authored. An
+        external placement reads its own block fields.
         """
         return {
             name: self._get_effective_setting(resolved, name)
@@ -2375,13 +2343,11 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         }
 
     def _get_context_for_template(self, snapshot=None):
-        """
-        Returns the context dict for LTI templates.
+        """Returns the context dict for LTI templates.
 
-        snapshot is the caller's single branch resolution when it already has one, so the
-        launch URLs, the form URL and every allowlisted presentation value of one render
-        describe the same selection even if it changes concurrently. Without it the caller
-        branch is resolved here, once.
+        snapshot is the caller's single branch resolution when it has one, so the launch URLs, the
+        form URL and every allowlisted presentation value of one render describe the same selection
+        even if it changes concurrently. Without it the branch is resolved here, once.
 
         Arguments:
             snapshot (_BranchSnapshot): optional caller-branch snapshot
@@ -2479,9 +2445,8 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
     def _add_field(self, node, field_name, field):
         """Write the canonical reference and drop the legacy UUID and key material.
 
-        A stored canonical value wins, blank included; otherwise a stored legacy marker
-        supplies the selection under the canonical attribute name. Neither the stored
-        content nor the legacy field is rewritten.
+        A stored canonical value wins, blank included; otherwise a stored legacy marker supplies
+        the selection under the canonical attribute name. Nothing is rewritten.
         """
         if field_name == "lti_1p3_passport_id":
             self._export_legacy_reference(node)
@@ -2493,8 +2458,8 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
     def _export_legacy_reference(self, node):
         """Write a stored legacy reference as the canonical attribute unless one is stored.
 
-        This mirrors parse_xml: the canonical attribute decides, and the legacy one only
-        fills in for content that has not been converted. No field is assigned.
+        Mirrors parse_xml: the canonical attribute decides, and the legacy one only fills in for
+        content that has not been converted. No field is assigned.
         """
         canonical = declared_field(self, "reusable_configuration_id")
         if canonical.is_set_on(self):

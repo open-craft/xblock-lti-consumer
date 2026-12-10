@@ -28,13 +28,11 @@ from .utils import (
 
 
 def get_placement_configuration(block):
-    """
-    Return the block's existing placement service row.
+    """Return the block's existing placement row, never creating one.
 
-    A runtime read never provisions: the row, its derived foreign key and the published
-    usage index are created by the publishing path, never by a launch, a callback, a
-    preview or a presentation read. A placement whose row is missing fails with its own
-    typed error instead of being reported as an unresolved selection.
+    The row, its derived foreign key and the published usage index are created by the
+    publishing path, not by a launch, a callback, a preview or a presentation read. A missing
+    row raises MissingServiceRow.
     """
     try:
         return LtiConfiguration.objects.get(location=block.scope_ids.usage_id)
@@ -51,13 +49,11 @@ def get_placement_configuration_by_config_id(config_id):
 
 
 def resolve_published_placement(config_id):
-    """
-    Return the placement row and its published-branch resolution for a callback.
+    """Return the placement row and its published-branch resolution for a callback.
 
-    A location-less row is a standalone service row, not an XBlock placement: it has no
-    published branch to resolve, so the read fails with the published-branch error before
-    any modulestore work instead of dereferencing a missing usage key. Standalone support
-    is a release decision, never a fallback here.
+    A location-less row is a standalone service row with no published branch, so the read
+    fails with MissingPublishedBlock before any modulestore work. Standalone support is a
+    release decision, not a fallback here.
     """
     placement = get_placement_configuration_by_config_id(config_id)
     if placement.location is None:
@@ -66,47 +62,37 @@ def resolve_published_placement(config_id):
 
 
 def config_id_for_block(block):
-    """
-    Returns the externally facing config_id of the placement this block serves.
+    """Returns the externally facing config_id of the placement this block serves.
 
-    The row is read, never created: no runtime read provisions service state. That ID is
-    suitable for use in launch data or get_consumer.
+    Read only, never created. Suitable for launch data or get_consumer.
     """
     return get_placement_configuration(block).config_id
 
 
 def get_lti_consumer_for_block(block):
-    """
-    Return the LTI consumer the caller's branch resolves for this block.
+    """Return the consumer for the caller's branch of this block.
 
-    The block handed in is already from the branch being served, so a learner launch
-    builds the published consumer while Studio preview builds the draft one.
+    The block passed in is already from the branch being served: published for a learner
+    launch, draft for Studio preview.
     """
     return get_placement_configuration(block).get_lti_consumer(resolve(block))
 
 
 def get_lti_consumer(config_id):
-    """
-    Retrieves the LTI Consumer instance for a placement-addressed service callback.
+    """Retrieves the LTI Consumer instance for a placement-addressed service callback.
 
-    A callback resolves the published branch only: a draft selection or override never
-    reaches a service callback, and nothing is created or repaired on the way.
+    A callback serves the published branch only; nothing is created or repaired here.
     """
     placement, resolved = resolve_published_placement(config_id)
     return placement.get_lti_consumer(resolved)
 
 
 def get_lti_1p3_launch_info(launch_data, resolved=None):
-    """
-    Retrieves the Client ID, Keyset URL and other urls used to configure a LTI tool.
+    """Retrieves the Client ID, Keyset URL and other urls used to configure a LTI tool.
 
-    When ``resolved`` is supplied, this uses that caller-branch resolution. When it is
-    omitted, it resolves the published placement from ``launch_data.config_id``, as a
-    service callback does. Identity comes from the resolution; the derived foreign key and
-    passport table are not read.
-
-    A location-less row has no published branch and raises ``MissingPublishedBlock``;
-    standalone rows are unsupported.
+    resolved is the caller branch's resolution. When it is omitted, the published placement is
+    resolved from launch_data.config_id, as a service callback does. Identity comes from the
+    resolution only.
     """
     lti_config, resolved = _launch_placement(launch_data, resolved)
     lti_consumer = lti_config.get_lti_consumer(resolved)
@@ -164,11 +150,10 @@ def get_lti_1p3_launch_start_url(
     dl_content_id=None,
     resolved=None,
 ):
-    """
-    Computes and retrieves the LTI URL that starts the OIDC flow.
+    """Computes and retrieves the LTI URL that starts the OIDC flow.
 
-    A caller that already holds the caller branch's resolution passes it; a
-    placement-addressed callback resolves the published branch instead.
+    Pass resolved when the caller already holds its branch's resolution; otherwise the
+    published branch is resolved.
     """
     placement, resolved = _launch_placement(launch_data, resolved)
     lti_consumer = placement.get_lti_consumer(resolved)

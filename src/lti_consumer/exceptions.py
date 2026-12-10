@@ -12,11 +12,10 @@ class LtiError(Exception):
 
 
 class ReusableConfigurationUnavailable(LtiError):
-    """Raised when a placement has no usable reusable configuration.
+    """A placement has no usable reusable configuration.
 
-    A placement without a bound registration, whose stored version is unassigned, or
-    whose stored identity is incomplete has no registration to serve a launch or a
-    token. The retained passport table is never a substitute.
+    No bound registration, unassigned version, or incomplete identity: nothing can serve
+    a launch or a token. The retained passport table does not fill in.
     """
 
 
@@ -28,10 +27,9 @@ class ExternalConfigurationNotFound(Exception):
 
 
 class ResolutionReason(str, Enum):
-    """Stable, machine-readable reason a placement cannot be resolved.
+    """Machine-readable reason a placement cannot be resolved.
 
-    Adapters translate a reason into wording; the value itself is part of the public
-    contract and never free text.
+    Adapters translate it into wording. The value is public contract, not free text.
     """
 
     UNBOUND = 'unbound'
@@ -46,12 +44,11 @@ class ResolutionReason(str, Enum):
 
 
 class PlacementResolutionError(LtiError):
-    """A placement cannot be resolved, with a stable reason and a non-sensitive message.
+    """A placement cannot be resolved: a stable reason plus a non-sensitive message.
 
-    Category is a ResolutionReason member, never free text. The message is diagnostic
-    only and carries no credential, key or stored-value material; adapters translate
-    the reason into user-facing wording. usage_key names the placement the caller asked
-    about, or None when the caller supplied the block itself.
+    reason is a ResolutionReason member. message is diagnostic only and carries no
+    credential, key or stored value. usage_key names the placement asked about, or None
+    when the caller passed the block itself.
     """
 
     def __init__(self, reason, message, usage_key=None):
@@ -61,7 +58,7 @@ class PlacementResolutionError(LtiError):
 
 
 class UnboundSelection(PlacementResolutionError):
-    """No reusable configuration is selected; the legacy fields are not a substitute."""
+    """No reusable configuration is selected. The legacy fields do not fill in."""
 
     def __init__(self, usage_key=None):
         super().__init__(
@@ -74,10 +71,8 @@ class UnboundSelection(PlacementResolutionError):
 class UnresolvedRegistration(PlacementResolutionError):
     """The selected registration cannot serve this placement.
 
-    The reason separates a malformed, nonexistent, inactive, incomplete or ineligible
-    registration, so a caller never reports one as another: an ineligible reference is
-    never collapsed into an unbound placement, and an incomplete registration is never
-    reported as a missing selection.
+    REASONS keeps the five cases apart: malformed, nonexistent, inactive, incomplete,
+    ineligible. None of them is reported as an unbound placement.
     """
 
     REASONS = frozenset({
@@ -102,7 +97,7 @@ class UnresolvedRegistration(PlacementResolutionError):
 
 
 class UnsupportedVersion(PlacementResolutionError):
-    """The selected registration has no usable LTI version; no version is inferred."""
+    """The selected registration has no usable LTI version. No version is inferred."""
 
     def __init__(self, message='The selected reusable configuration has no usable LTI version.', usage_key=None):
         super().__init__(ResolutionReason.UNSUPPORTED_VERSION, message, usage_key)
@@ -111,8 +106,7 @@ class UnsupportedVersion(PlacementResolutionError):
 class MissingPublishedBlock(PlacementResolutionError):
     """A placement-addressed read found no published version of the block.
 
-    The draft branch is never substituted: a placement with no published version has no
-    learner-visible placement to resolve.
+    Callers get nothing back; the draft branch is not read instead.
     """
 
     def __init__(self, usage_key):
@@ -126,8 +120,8 @@ class MissingPublishedBlock(PlacementResolutionError):
 class MissingServiceRow(PlacementResolutionError):
     """A valid published binding lacks its placement service row (runtime switch, B1c).
 
-    The type is part of the taxonomy so a provisioning failure is never reported as an
-    unbound placement or a registration problem; the resolver itself never raises it.
+    Kept separate so a provisioning failure is not reported as unbound or as a
+    registration problem. The resolver itself never raises it.
     """
 
     def __init__(self, message='The published placement has no service row.', usage_key=None):

@@ -4,10 +4,7 @@ Reusable Configuration: Placement Override Allowlist
 Status
 ======
 
-Accepted. This is a transcription of Appendix A of "Reusable LTI config:
-Functional Requirements" (the "Which settings are reusable?" allocation), so
-that the placement resolver and the legacy cutover share one reviewable list.
-Recorded 2026-12-03.
+Accepted.
 
 Context
 ========
@@ -25,12 +22,8 @@ Decision
 
 The placement override allowlist is exactly the set of rows marked "Yes"
 below. One constant in the code base (the placement resolver's allowlist,
-also imported by the cutover's override materializer) mirrors this table,
-and a unit test parses this file to assert that the constant and the table
-agree. B1b records the XBlock field name for each row next to the constant.
-
-The table reproduces Appendix A. Single backticks from the source are
-doubled for reStructuredText; the wording is otherwise unchanged.
+also imported by the cutover's override materializer) mirrors this table.
+B1b records the XBlock field name for each row next to the constant.
 
 .. list-table::
    :header-rows: 1
@@ -227,25 +220,20 @@ doubled for reStructuredText; the wording is otherwise unchanged.
      - -
      -
 
-Where later decisions supersede the requirements text
-=====================================================
+Rules
+=====
 
-1. **Blank values.** Appendix A says "A blank placement value inherits the
-   configuration value." Superseded: inherit means the key is absent from
-   the placement's ``placement_overrides`` settings dictionary; a present key
-   holding ``''``, ``False``, ``0`` or ``[]`` is an override, and ``None`` is
-   rejected as an inheritance marker.
-2. **Name uniqueness.** Appendix A requires the configuration name to be
-   unique across the site. Superseded by the implemented service layer: a
-   name must be non-blank for new configurations and explicit renames but may
-   duplicate an existing name; a configuration's identity is its
-   ``passport_id``, never its name.
-3. **LTI 1.1 launch URL override.** Appendix A marks this override
-   "(new)": it is not available in the current LTI 1.1 workflow. It is part
-   of the allowlist, because legacy LTI 1.1 blocks carry a per-block launch
-   URL today and the cutover needs this override to represent them
-   faithfully. The registration supplies the launch URL as the default; an
-   explicit placement override may replace it.
+1. **Blank values.** Inherit means the key is absent from the placement's
+   ``placement_overrides`` settings dictionary; a present key holding ``''``,
+   ``False``, ``0`` or ``[]`` is an override, and ``None`` is rejected as an
+   inheritance marker.
+2. **Name uniqueness.** A name must be non-blank for new configurations and
+   explicit renames but may duplicate an existing name; a configuration's
+   identity is its ``passport_id``, never its name.
+3. **LTI 1.1 launch URL override.** It is part of the allowlist, because
+   legacy LTI 1.1 blocks carry a per-block launch URL and the cutover needs
+   this override to represent them faithfully. The registration supplies the
+   launch URL as the default; an explicit placement override may replace it.
 
 Consequences
 ============
@@ -256,5 +244,5 @@ Consequences
 - The cutover turns every allowlisted legacy effective value into an explicit
   override, even when it equals the configuration's default, and reports a
   differing non-allowlisted value as a direct conflict.
-- Changing the allowlist means editing this table and the constant together;
-  the parsing test fails the build when they disagree.
+- Changing the allowlist means editing this table and the constant in the
+  same change.

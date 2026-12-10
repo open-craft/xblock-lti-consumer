@@ -118,12 +118,11 @@ def load_enough_xblock(location: UsageKey):  # pragma: nocover
 
 
 def load_published_xblock(location):  # pragma: nocover
-    """Load the published branch of a course block, or nothing when it has no published version.
+    """Load the published branch of a course block, or None when it has none.
 
-    Only a course-backed placement has a published branch here. A library block, any other
-    unsupported key and a missing location have none, and no library block or draft branch
-    is read in their place, so they report nothing before any modulestore work instead of
-    failing on the key.
+    Library blocks, unsupported keys and missing locations have no published branch here.
+    They return None before any modulestore call instead of failing on the key, and no
+    library block or draft branch is read in their place.
     """
     if not isinstance(getattr(location, 'context_key', None), CourseKey):
         return None
@@ -140,26 +139,23 @@ def load_published_xblock(location):  # pragma: nocover
 
 
 def serves_the_published_branch(block):
-    """Return whether this runtime loaded ``block`` from its published branch.
+    """Return whether this runtime loaded the block from its published branch.
 
-    The LMS runs a published-only modulestore, so the block it loaded is the branch
-    launches and callbacks serve. An explicit draft branch, a Studio preview, a mapped host
-    that may select the draft branch, and an unset or unknown setting all return False. The
-    legacy mongo store records a draft on the item rather than the usage key, so
-    ``is_draft`` is checked too; an LMS staff preview can ask for the draft while the
-    setting still says published-only.
+    Block-local markers win: the legacy mongo store records a draft on the item rather than
+    the usage key, and an explicit draft branch is never the served branch. Otherwise the
+    modulestore's effective branch setting decides, so a preview, import or mapped host that
+    selects the draft is not mistaken for published content.
     """
     # pylint: disable=import-error,import-outside-toplevel
     from xmodule.modulestore import ModuleStoreEnum
+    from xmodule.modulestore.django import modulestore
 
     if getattr(block, 'is_draft', False):
         return False
     usage_id = getattr(getattr(block, 'scope_ids', None), 'usage_id', None)
     if getattr(usage_id, 'branch', None) == ModuleStoreEnum.BranchName.draft:
         return False
-    if getattr(settings, 'HOSTNAME_MODULESTORE_DEFAULT_MAPPINGS', None):
-        return False
-    return getattr(settings, 'MODULESTORE_BRANCH', None) == ModuleStoreEnum.Branch.published_only
+    return modulestore().get_branch_setting() == ModuleStoreEnum.Branch.published_only
 
 
 def save_xblock(block):  # pragma: nocover

@@ -1,38 +1,12 @@
 """Resolve one placement's effective settings from the registration it selects.
 
-Callers hand in the block from the branch they are serving: the published branch for
-learners and service callbacks, the draft branch for Studio preview. They receive the
-registration-owned version, the registration itself as the identity source, and the
-allowlisted settings it supplies with the placement's explicit overrides applied on top.
-Nothing here writes: no row, field, binding or index entry is created, repaired or updated.
-
-Registration authority: the selected registration supplies the version, the identity and
-the default of every Appendix A allowlisted field, and a placement overrides only those
-fields, by key presence in its placement_overrides settings dictionary. The block's own
-lti_version, the legacy lti_1p3_passport_id and external_config fields, the retained
-passport table and the derived LtiConfiguration.reusable_configuration foreign key are
-never read. External-mode placements keep their own mode and are passed through as
-external, without a selection or a registration read.
-
-Binding validation lives in one helper (_binding) that both public entry points call: the
-canonical selection read, the registration lookup, the active check and the destination
-coverage check each exist once. Launch-only checks stay separate: an unusable version and
-an incomplete registration are launch failures rather than binding states, so they do not
-tell an author to reselect a perfectly selectable registration. A destination with no
-recognized course has no recognized coverage and is ineligible rather than exempt; no
-library-specific rule is added by this module.
-
-The allowlist mirrors docs/decisions/0009-reusable-configuration-placement-allowlist.rst
-row for row, and a unit test parses that document to prove it. Both Launch URL rows are
-allowlisted: each is a connection setting whose default the registration owns and whose
-value an explicit placement override may replace (the LTI 1.1 row exists so a legacy
-per-block launch URL has somewhere to become an explicit override). Every other
-connection, identity and service setting is configuration-only.
-
-The module never promotes a draft: resolve_published loads the published branch and
-fails with a typed error when the block has none. A location with no published course
-branch at all (a library block, another unsupported key or a missing location) is that
-same typed denial: no library block and no draft branch is read in its place.
+- Reads only the branch the caller passes and writes nothing.
+- The registration supplies version, identity and defaults; a placement overrides
+  allowlisted fields by key presence in placement_overrides.
+- A published read raises MissingPublishedBlock instead of falling back to the draft.
+- External-mode placements pass through with no registration read.
+- Binding states and launch-only failures are reported separately.
+- The allowlist is docs/decisions/0009-reusable-configuration-placement-allowlist.rst.
 """
 
 import uuid
@@ -87,11 +61,12 @@ LAUNCH_URL_FIELDS = {
 class BindingState(str, Enum):
     """The four selection states a placement can be in.
 
-    ok means the selection names an existing, active registration that covers the
-    destination. unbound means no selection. stale means the selection cannot resolve at
-    all (malformed, deleted or inactive), so the author may reselect. ineligible means the
-    registration exists and is active but its Creation Context does not cover the
-    destination, and it is reported separately from unbound.
+    ok: the selection names an existing, active registration that covers the destination.
+    unbound: nothing is selected.
+    stale: the selection cannot resolve at all (malformed, deleted or inactive), so the
+    author may reselect.
+    ineligible: the registration exists and is active, but its Creation Context does not
+    cover the destination. This is reported separately from unbound.
     """
 
     OK = 'ok'
@@ -102,12 +77,12 @@ class BindingState(str, Enum):
 
 @dataclass(frozen=True)
 class BindingStatus:
-    """One placement's binding state plus the reason it is not ok.
+    """One placement's binding state, plus the reason when it is not ok.
 
-    status is never stale for a missing version or missing registration material: those
-    are launch facts reported by resolve, not selection problems. reason is None exactly
-    when status is ok, and otherwise the ResolutionReason that resolve raises for the same
-    placement, so an authoring surface never re-derives it.
+    A missing version or missing registration material never makes status stale; resolve
+    reports those as launch failures. reason is None exactly when status is ok, and
+    otherwise the ResolutionReason resolve raises for the same placement, so an authoring
+    surface does not derive it again.
     """
 
     status: BindingState
@@ -125,7 +100,7 @@ class _Binding(NamedTuple):
 
 @dataclass(frozen=True)
 class PlacementOverrideField:
-    """One Appendix A row: its recorded label, its block field and its registration field."""
+    """One allowlist row: its recorded label, its block field and its registration field."""
 
     adr_row: str
     block_field: str
@@ -160,15 +135,15 @@ PLACEMENT_OVERRIDE_ALLOWLIST = {
 
 @dataclass(frozen=True)
 class ResolvedPlacement:
-    """One placement's resolved settings, read-only.
+    """One placement's resolved settings. Read-only.
 
     configuration is the selected registration and the only identity source: its version,
     credentials, signing material and tool identity are read from it, never from the block
     or the retained passport table. version is that registration's version. settings holds
     the effective value of every allowlisted field, keyed by the XBlock field name the
-    placement override dictionary uses. external marks a placement in the external mode,
-    which keeps its own identity and settings source and reports no version here: its caller
-    reads the provider version, with the placement row as the historical fallback.
+    override dictionary uses. external marks a placement in the external mode, which keeps
+    its own identity and settings source, so version is None and the caller reads the
+    provider version with the placement row as the historical fallback.
     """
 
     configuration: ReusableLtiConfiguration | None
@@ -180,9 +155,9 @@ class ResolvedPlacement:
 class PublishedBinding(NamedTuple):
     """The registration a published placement selects, without its settings.
 
-    A verification-only read publishes the keyset a registration already signed with, and
-    a keyset carries no placement settings. configuration is the selected registration or
-    None for an external placement, version is that registration's version, and external
+    A verification-only read publishes the keyset a registration has already signed with,
+    and a keyset carries no placement settings. configuration is the selected registration,
+    or None for an external placement. version is that registration's version, and external
     marks the mode that keeps its own identity source.
     """
 
@@ -197,16 +172,14 @@ def resolve(block, *, require_active=True):
     Returns a ResolvedPlacement, or raises PlacementResolutionError: UnboundSelection when
     nothing is selected, UnresolvedRegistration for a malformed, nonexistent, inactive,
     incomplete or ineligible registration, and UnsupportedVersion when the registration has
-    no usable LTI version. Never reads or writes another branch, the placement row, the
-    derived foreign key or the retained passport table.
+    no usable LTI version. Only the caller's branch and the selected registration are read,
+    and nothing is written.
 
-    require_active defaults to True: a deactivated registration is stale and cannot serve a
-    launch or issue a token. A verification-only caller (checking an already-issued bearer
-    token or a keyset for a message already sent) passes False to keep every other check
-    (selection, existence, coverage, version, identity and completeness) and skips only
-    the active gate. A keyset read, which needs no launch URL and no placement settings,
-    uses resolve_published_binding instead. It is never a fallback to a draft or another
-    row.
+    require_active defaults to True, so a deactivated registration cannot serve a launch or
+    issue a token. A verification-only caller, checking an already-issued bearer token,
+    passes False: selection, existence, coverage, version, identity and completeness are
+    still checked, and only the active gate is skipped. A keyset read, which needs no launch
+    URL and no placement settings, uses resolve_published_binding instead.
     """
     binding = _binding(block, require_active=require_active)
     if binding.external:
@@ -226,33 +199,29 @@ def resolve(block, *, require_active=True):
 
 
 def resolve_published(usage_key, *, require_active=True):
-    """Resolve the published branch of a placement; the only entry service callbacks may use.
+    """Resolve the published branch of a placement. The only entry service callbacks may use.
 
-    A placement-addressed callback resolves the published block and never the draft, so a
-    draft selection or override cannot reach a callback. A block with no published version
-    raises MissingPublishedBlock; there is no draft fallback.
+    A callback addressed to a placement resolves the published block and never the draft, so
+    a draft selection or override cannot reach it. A block with no published version raises
+    MissingPublishedBlock; there is no draft fallback.
 
-    require_active is the explicit verification opt-in: only a caller that verifies
-    already-issued material (an existing bearer token) passes False. Every other check
-    still applies, and launch/token issuance must keep the default True so a deactivated
-    registration is denied. A keyset read, which needs no launch URL and no placement
-    settings, uses resolve_published_binding instead.
+    require_active is the verification opt-in described in resolve. Launch and token
+    issuance keep the default True, so a deactivated registration is denied.
     """
     return resolve(load_published_block(usage_key), require_active=require_active)
 
 
 def resolve_published_binding(usage_key):
-    """Resolve the published placement to the registration it selects, without its settings.
+    """Return the registration a published placement selects, without its settings.
 
-    A verification-only read publishes the keyset a registration already signed with, and
-    a keyset has no placement settings. This returns the registration itself after the
-    same binding checks resolve uses, except that it skips the active gate and every
-    launch-only check: a deactivated or not-yet-launchable registration must still publish
-    the key it already signed with. It never merges or even reads the placement override
-    map, so malformed content overrides cannot hide a usable keyset. The identity itself is
-    read by the caller (get_runtime_identity), so a missing or inconsistent one is denied
-    there. A missing or unsupported location is a MissingPublishedBlock denial, never a
-    substitute read.
+    A verification-only read publishes the keyset a registration has already signed with,
+    and a keyset has no placement settings. The binding checks are the same as resolve's,
+    except that the active gate and every launch-only check are skipped: a deactivated or
+    not-yet-launchable registration must still publish the key it already signed with. The
+    override map is never read, so malformed content overrides cannot hide a usable keyset.
+    The caller reads the identity itself (get_runtime_identity), which denies a missing or
+    inconsistent one. A missing or unsupported location raises MissingPublishedBlock rather
+    than reading a substitute.
     """
     block = load_published_block(usage_key)
     binding = _binding(block, require_active=False)
@@ -270,9 +239,10 @@ def resolve_published_binding(usage_key):
 def load_published_block(usage_key):
     """Return the published block of a placement, or raise the typed published-branch denial.
 
-    The block is loaded once and handed to a resolution: a caller that must load it before
-    an authorization decision resolves that same block afterwards instead of reloading the
-    branch. A location with no published course branch is the MissingPublishedBlock denial.
+    The block is loaded once and handed to a resolution, so a caller that must load it
+    before an authorization decision resolves that same block afterwards instead of
+    reloading the branch. A location with no published course branch raises
+    MissingPublishedBlock.
     """
     block = compat.load_published_xblock(usage_key)
     if block is None:
@@ -283,8 +253,8 @@ def load_published_block(usage_key):
 def binding_status(block):
     """Return what the caller's block currently selects, without raising.
 
-    The same single binding validation resolve uses, reported as values for authoring
-    surfaces. An external placement has no selection to report and returns ok. Version and
+    This is the binding validation resolve uses, reported as values for authoring surfaces.
+    An external placement has no selection to report and returns ok. Version and
     completeness are launch-only and are not reported here.
     """
     binding = _binding(block)
@@ -294,8 +264,8 @@ def binding_status(block):
 def _binding(block, *, require_active=True):
     """Return the selection facts of one placement: read, look up, check active, check coverage.
 
-    require_active=False is the verification-only opt-in: an inactive registration keeps
-    its selection facts and still has to pass the coverage check.
+    With require_active=False, an inactive registration keeps its selection facts and still
+    has to pass the coverage check.
     """
     if _is_external(block):
         return _Binding(configuration=None, status=BindingState.OK, reason=None, external=True)
@@ -347,8 +317,8 @@ def _placement_overrides(block):
 def _merged_settings(configuration, overrides):
     """Return the allowlisted effective value of every row: override, else registration default.
 
-    Only key presence in the override map decides; a present falsy value stays an override,
-    and a key outside the allowlist is settings authority for nothing.
+    Only key presence in the override map decides. A present falsy value is still an
+    override, and a key outside the allowlist changes no setting.
     """
     return {
         block_field: overrides[block_field] if block_field in overrides
@@ -360,8 +330,8 @@ def _merged_settings(configuration, overrides):
 def _require_launchable(configuration, usage_key, settings):
     """Raise the launch-only failure that keeps this registration from serving this launch.
 
-    These are not binding states: the selection is valid and a reselect would not help.
-    They are checked after the binding so an unbound or ineligible placement keeps its own
+    These are not binding states: the selection is valid and reselecting would not help.
+    They run after the binding checks, so an unbound or ineligible placement keeps its own
     more actionable reason.
     """
     if configuration.version not in SUPPORTED_VERSIONS:
@@ -374,7 +344,7 @@ def _is_complete(configuration, settings):
     """Return whether the registration can serve a launch with the resolved settings.
 
     Completeness is the registration's own material plus the effective launch URL, which an
-    allowlisted placement override may supply. No value is compared with a default and
+    allowlisted placement override may supply. No value is compared with a default, and
     nothing is generated, repaired or inferred here.
     """
     if not settings[LAUNCH_URL_FIELDS[configuration.version]]:

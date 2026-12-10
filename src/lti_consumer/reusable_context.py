@@ -39,15 +39,11 @@ class CreationContext:
 def covers_course(configuration, course_key):
     """Return whether a configuration's Creation Context covers a destination course.
 
-    This is the one destination-coverage rule shared by the placement resolver, the
-    import path, the Studio paste preflight and the picker: site covers every course,
-    a course context covers that course, and an organization context covers the courses
-    of its organization. A custom course (CCX) is covered by a context naming the course
-    it runs under as well as by one naming the custom course itself; nothing narrower
-    covers either. It does not depend on the actor: coverage is a property of the
-    stored Creation Context and the destination, not of who is asking. It takes no policy
-    instance, reads no platform fact and raises nothing: an unassigned,
-    unknown or malformed context, and a destination that is not a course, cover nothing.
+    One rule, shared by the resolver, import, Studio paste preflight and the picker: site
+    covers every course, a course context covers that course, an organization context
+    covers its organization's courses. A CCX is also covered by the course it runs under.
+    No actor check, no platform read, no raise: an unassigned, unknown or malformed
+    context, or a destination that is not a course, covers nothing.
     """
     if course_key is None or getattr(configuration, 'context_type', None) is None:
         return False

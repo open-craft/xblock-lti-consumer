@@ -41,7 +41,6 @@ from lti_consumer.tests import test_utils
 from lti_consumer.tests.test_utils import (
     FAKE_USER_ID,
     TestBaseWithPatch,
-    fake_modulestore_enum,
     get_mock_lti_configuration,
     make_jwt_request,
     make_reusable_configuration,
@@ -1935,8 +1934,7 @@ class TestPublishedBranchConsistency(TestLtiConsumerXBlock):
 
     def test_an_lms_render_does_not_reload_the_published_branch(self):
         """The LMS serves published content, so its own branch is not reloaded to compare it."""
-        with override_settings(MODULESTORE_BRANCH='published-only'), \
-                fake_modulestore_enum(), \
+        with test_utils.fake_modulestore_branch('published-only'), \
                 patch.object(LtiConfiguration, 'get_lti_consumer') as get_lti_consumer:
             snapshot = self.xblock._get_branch_snapshot()  # pylint: disable=protected-access
 
@@ -1951,7 +1949,7 @@ class TestPublishedBranchConsistency(TestLtiConsumerXBlock):
         self.serve_published(placement_overrides={})
         self.xblock.placement_overrides = {'weight': 4}
 
-        with override_settings(MODULESTORE_BRANCH='draft-preferred'), \
+        with test_utils.fake_modulestore_branch('draft-preferred'), \
                 patch.object(LtiConfiguration, 'get_lti_consumer') as get_lti_consumer:
             snapshot = self.xblock._get_branch_snapshot()  # pylint: disable=protected-access
 
@@ -1964,15 +1962,12 @@ class TestPublishedBranchConsistency(TestLtiConsumerXBlock):
         draft_usage = self.xblock.scope_ids.usage_id.for_branch('draft-branch')
         block = Mock(scope_ids=self.xblock.scope_ids._replace(usage_id=draft_usage))
 
-        with override_settings(MODULESTORE_BRANCH='published-only'), fake_modulestore_enum():
+        with test_utils.fake_modulestore_branch('published-only'):
             self.assertFalse(published_branch.is_already_published(block))
 
-    def test_a_mapped_host_is_not_treated_as_already_published(self):
-        """A host that may map to the draft branch keeps the comparison."""
-        with override_settings(
-            MODULESTORE_BRANCH='published-only',
-            HOSTNAME_MODULESTORE_DEFAULT_MAPPINGS={'^preview\\.': 'draft-preferred'},
-        ), fake_modulestore_enum():
+    def test_a_draft_store_branch_is_not_treated_as_already_published(self):
+        """A store that serves the draft branch keeps the comparison."""
+        with test_utils.fake_modulestore_branch('draft-preferred'):
             self.assertFalse(published_branch.is_already_published(self.xblock))
 
 

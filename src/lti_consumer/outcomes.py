@@ -100,17 +100,11 @@ class OutcomeService:
         """
         Arguments:
             xblock: the placement this request addresses.
-            lti_consumer: the LTI 1.1 consumer the caller already resolved for this
-                request. The handler resolves the branch once, before building, so it
-                passes the consumer it verified instead of letting the service resolve
-                and build a second one.
-            accept_grades_past_due: the caller branch's effective deadline setting. The
-                handler passes the resolved value, so an explicit override decides and a
-                falsy override is not replaced by the block's own field. Without it the
-                block's own field decides, as before.
-            max_score: the caller branch's already-resolved maximum. The handler resolved
-                the branch once, so it passes the value it computed instead of resolving
-                grading a second time. Without it the block resolves its own maximum.
+            lti_consumer: consumer the caller already resolved for this request. Without
+                it the service builds one and resolves the branch a second time.
+            accept_grades_past_due: resolved deadline setting. None means the block's own
+                field decides, so an explicit falsy override is kept.
+            max_score: already-resolved maximum. When omitted the block resolves its own.
         """
         self.xblock = xblock
         self._lti_consumer = lti_consumer
@@ -121,8 +115,7 @@ class OutcomeService:
     def max_score(self):
         """The maximum this grade is published against.
 
-        A caller that resolved the branch passes the value; a direct caller without one
-        resolves the block's own maximum, exactly as before.
+        Falls back to the block's own max_score() when the caller passed none.
         """
         if self._max_score is _MAX_SCORE_NOT_GIVEN:
             return self.xblock.max_score()
@@ -132,8 +125,7 @@ class OutcomeService:
     def accept_grades_past_due(self):
         """Whether a grade submitted after the due date is still accepted.
 
-        A caller that resolved the branch passes the effective setting; a direct caller
-        without one gets the block's own field.
+        Falls back to the block's own field when the caller passed none.
         """
         if self._accept_grades_past_due is None:
             return self.xblock.accept_grades_past_due
@@ -143,8 +135,7 @@ class OutcomeService:
     def lti_consumer(self):
         """The LTI 1.1 consumer whose credentials verify this request.
 
-        A caller that resolved the branch passes it in; a direct caller without one gets a
-        consumer built from the block's own resolution, never a cached one.
+        Built once from the block's own resolution when the caller passed none.
         """
         if self._lti_consumer is None:
             self._lti_consumer = self.xblock.get_lti_consumer()

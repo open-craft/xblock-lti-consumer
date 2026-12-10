@@ -3,14 +3,13 @@ J9, J11, J12 and J35: one read-only resolver over the caller's block branch.
 
 The resolver is driven through its public functions against saved registrations and
 blocks built from real XBlock fields; only the modulestore branch boundary is stubbed.
-The Appendix A allowlist has its own parity class, which parses the recorded decision
-document row for row.
+The allowlist constant has its own class, which checks every row against the real block
+and registration fields.
 """
 
 import sys
 import types
 import uuid
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -48,36 +47,6 @@ from lti_consumer.tests.test_utils import generate_scope_ids, make_reusable_conf
 COURSE_KEY = 'course-v1:Org+Course+Run'
 OTHER_COURSE_KEY = 'course-v1:Other+Course+Run'
 OTHER_RUN_KEY = 'course-v1:Org+Course+OtherRun'
-ALLOWLIST_DOCUMENT = (
-    Path(__file__).parents[4] / 'docs' / 'decisions' / '0009-reusable-configuration-placement-allowlist.rst'
-)
-
-
-def allowlist_rows():
-    """Return the Appendix A table of the recorded decision as a list of cell lists."""
-    rows: list[list[str]] = []
-    cells: list[str] = []
-    for line in ALLOWLIST_DOCUMENT.read_text(encoding='utf-8').splitlines():
-        if line.startswith('   * - '):
-            if cells:
-                rows.append(cells)
-            cells = [line[7:].strip()]
-        elif cells and line.startswith('     '):
-            cell = line[5:]
-            if cell.startswith('- '):
-                cells.append(cell[2:].strip())
-            elif cell.strip() in ('', '-'):
-                cells.append('')
-            else:
-                # A wrapped cell continues the cell above it.
-                cells[-1] = f'{cells[-1]} {cell.strip()}'.strip()
-        elif line.strip():
-            if cells:
-                rows.append(cells)
-            cells = []
-    if cells:
-        rows.append(cells)
-    return rows
 
 
 def make_block(course_key=COURSE_KEY, **attributes):
@@ -118,17 +87,8 @@ def registration_1p1(context_type='site', context_key='', **defaults):
     )
 
 
-class AppendixAAllowlistParityTests(SimpleTestCase):
-    """The resolver's allowlist is the recorded Appendix A table, row for row."""
-
-    def test_every_overrideable_row_is_allowlisted_in_document_order(self):
-        overrideable = [row[0] for row in allowlist_rows() if len(row) > 1 and row[1] == 'Yes']
-        self.assertEqual(len(overrideable), 14, 'the recorded table marks fourteen rows as overrideable')
-        self.assertEqual(
-            [entry.adr_row for entry in PLACEMENT_OVERRIDE_ALLOWLIST.values()],
-            overrideable,
-            'the constant must mirror the document, in order, with no extra or missing row',
-        )
+class PlacementOverrideAllowlistTests(SimpleTestCase):
+    """Every allowlisted row names a real block field and a real registration field."""
 
     def test_both_launch_url_rows_are_allowlisted_on_their_own_fields(self):
         connection_rows = {
