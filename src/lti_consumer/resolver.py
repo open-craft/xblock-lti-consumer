@@ -6,7 +6,7 @@
 - A published read raises MissingPublishedBlock instead of falling back to the draft.
 - External-mode placements carry only their authored provider reference and version.
 - Binding states and launch-only failures are reported separately.
-- The allowlist is docs/decisions/0009-reusable-configuration-placement-allowlist.rst.
+- The allowlist is docs/decisions/0009-reusable-lti-registrations-and-placement-binding.rst.
 """
 
 import uuid
@@ -110,10 +110,10 @@ class PlacementOverrideField:
 
 PLACEMENT_OVERRIDE_ALLOWLIST = {
     'launch_url': PlacementOverrideField(
-        'Launch URL (currently LTI 1.1 URL)', 'launch_url', 'lti_1p1_launch_url',
+        'Launch URL (LTI 1.1)', 'launch_url', 'lti_1p1_launch_url',
     ),
     'lti_1p3_launch_url': PlacementOverrideField(
-        'Launch URL', 'lti_1p3_launch_url', 'lti_1p3_launch_url',
+        'Launch URL (LTI 1.3)', 'lti_1p3_launch_url', 'lti_1p3_launch_url',
     ),
     'display_name': PlacementOverrideField('Display Name', 'display_name', 'display_name'),
     'has_score': PlacementOverrideField('Enable Grading', 'has_score', 'enable_grading'),

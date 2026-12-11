@@ -97,11 +97,11 @@ class PlacementOverrideAllowlistTests(SimpleTestCase):
         }
         self.assertEqual(
             list(connection_rows),
-            ['Launch URL (currently LTI 1.1 URL)', 'Launch URL'],
+            ['Launch URL (LTI 1.1)', 'Launch URL (LTI 1.3)'],
             'both Launch URL rows are allowlisted, and they are distinct rows',
         )
-        lti_1p1_row = connection_rows['Launch URL (currently LTI 1.1 URL)']
-        lti_1p3_row = connection_rows['Launch URL']
+        lti_1p1_row = connection_rows['Launch URL (LTI 1.1)']
+        lti_1p3_row = connection_rows['Launch URL (LTI 1.3)']
         self.assertEqual(
             ('launch_url', 'lti_1p1_launch_url'),
             (lti_1p1_row.block_field, lti_1p1_row.configuration_field),
