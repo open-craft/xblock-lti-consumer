@@ -66,10 +66,7 @@ class RuntimeIdentity(NamedTuple):
 
 
 class ExternalRegistrationIdentity(NamedTuple):
-    """Provider-supplied LTI 1.3 identity, mapped from an external configuration.
-
-    Same fields as RuntimeIdentity, so one builder serves both sources.
-    """
+    """Same shape as RuntimeIdentity so one consumer builder serves both sources."""
 
     client_id: str | None
     deployment_id: str | None
@@ -80,10 +77,7 @@ class ExternalRegistrationIdentity(NamedTuple):
 
 
 def external_registration_identity(external_config):
-    """Return the identity an external configuration supplies, without defaults.
-
-    The caller keeps its own deployment ID policy.
-    """
+    """The deployment ID default stays with the caller, which owns that policy."""
     return ExternalRegistrationIdentity(
         client_id=external_config.get('lti_1p3_client_id'),
         deployment_id=external_config.get('lti_1p3_deployment_id'),
@@ -95,12 +89,7 @@ def external_registration_identity(external_config):
 
 
 def external_config_from_selection(external_config_id):
-    """Return the provider configuration the authored external selection names.
-
-    The selection is the block's own external reference, published with the content. The
-    placement row's stored copy is never read: nothing keeps it current. A blank selection is
-    a typed failure, never a read of every configuration.
-    """
+    """Only the authored reference is trusted, because nothing keeps the row's stored copy current."""
     if not external_config_id:
         raise ReusableConfigurationUnavailable(
             "This placement has no external configuration ID."
@@ -109,15 +98,7 @@ def external_config_from_selection(external_config_id):
 
 
 def authored_external_version(external_config_id, authored_fallback=None, context=None):
-    """Return the LTI version an external placement serves, without raising.
-
-    The provider's own version wins. A provider that omits it, or that cannot be read, leaves
-    the block's authored lti_version, which is the fallback the runtime used to keep on the
-    placement row. A blank selection reads no configuration at all.
-
-    context is the filter context. A runtime read passes none, matching the consumer build; an
-    authoring read passes the block's course key, which is the context Studio has always used.
-    """
+    """A provider that omits or cannot supply its version leaves the block's authored one."""
     if not external_config_id:
         return authored_fallback
     try:
@@ -141,11 +122,7 @@ class _Lti13Settings(NamedTuple):
 
 
 def build_lti_1p3_consumer(consumer_class, identity, settings=None):
-    """Return one LTI 1.3 consumer from an identity and optional launch settings.
-
-    identity is a RuntimeIdentity or an ExternalRegistrationIdentity. settings is omitted by a
-    caller that only verifies a token, so the consumer carries no URLs or redirect URIs.
-    """
+    """A caller that only verifies a token passes no settings, so the consumer carries no URLs."""
     return consumer_class(
         iss=get_lti_api_base(),
         lti_oidc_url=settings.oidc_url if settings else None,
@@ -161,11 +138,7 @@ def build_lti_1p3_consumer(consumer_class, identity, settings=None):
 
 
 def _validated_public_jwk(private_key, private_key_id, stored_jwk):
-    """Parse a stored public keyset and check that it carries the signing key.
-
-    A malformed keyset, an unparsable key or a key that does not match the stored private key
-    raises ReusableConfigurationUnavailable instead of publishing unusable material.
-    """
+    """Unusable stored material must fail here rather than be published."""
     try:
         key_set = json.loads(stored_jwk)
     except (TypeError, ValueError) as exc:
@@ -500,12 +473,7 @@ class ReusableLtiConfiguration(models.Model):
         self.save()
 
     def get_runtime_identity(self):
-        """Return the stored registration material a runtime request needs.
-
-        Usable only with a client ID, a signing key pair and one tool key source. Rows are never
-        repaired or rotated: a missing or invalid value raises. Launch, presentation and grading
-        settings are not checked here.
-        """
+        """Rows are never repaired or rotated, so missing or invalid material raises."""
         if self.version != self.LTI_1P3:
             raise ReusableConfigurationUnavailable(
                 "Only an LTI 1.3 registration can serve a launch or a token."
@@ -820,12 +788,8 @@ class LtiConfiguration(models.Model):
 
     @cached_property
     def external_config(self):
-        """
-        Return the provider configuration this row's stored external ID names.
-
-        Row-only compatibility read: launches, tokens and placement-addressed callbacks select
-        the provider from the authored, published reference instead, because nothing keeps
-        this column current. Kept for callers that already hold a row and no content.
+        """Kept for callers that already hold a row and no content; runtime reads use the authored
+        reference.
         """
         if not self.external_id:
             raise ReusableConfigurationUnavailable(
@@ -834,19 +798,11 @@ class LtiConfiguration(models.Model):
         return get_external_config_from_filter({}, self.external_id)
 
     def get_external_version(self):
-        """Return the LTI version an external configuration supplies.
-
-        Row-only compatibility read, with the row's stored version as the historical fallback
-        for a provider that omits one. Runtime reads use the authored selection's version.
-        """
+        """Row-only compatibility read; runtime reads take the authored version."""
         return self.external_config.get('version') or self.version
 
     def _get_lti_1p1_consumer(self, resolved):
-        """Return the LTI 1.1 consumer one resolved placement describes.
-
-        Key and secret come from the registration; the launch URL is the allowlisted setting a
-        placement override may replace.
-        """
+        """The launch URL is allowlisted, so a placement override may replace the registration default."""
         configuration = resolved.configuration
         return LtiConsumer1p1(
             resolved.settings['launch_url'],
@@ -855,13 +811,7 @@ class LtiConfiguration(models.Model):
         )
 
     def _get_external_consumer(self, resolved, *, seed_declarative_line_item=True):
-        """Return the consumer the authored external selection of one placement owns.
-
-        The provider the authored reference names supplies the version, identity and launch
-        settings. A provider that omits its version leaves the version this branch resolves, the
-        block's own authored lti_version. No registration, passport row, derived foreign key or
-        stored external ID is read.
-        """
+        """An unversioned provider leaves the block's authored version."""
         external = external_config_from_selection(resolved.external_config_id)
         version = external.get('version') or resolved.version
         if version == self.LTI_1P1:
@@ -890,12 +840,7 @@ class LtiConfiguration(models.Model):
         )
 
     def _lti_1p3_settings(self, resolved):
-        """Return the LTI 1.3 launch settings one resolved placement uses.
-
-        Every connection, redirect and Advantage setting comes from the registration, except the
-        allowlisted launch URL, which a placement override may replace. An external configuration
-        supplies its own.
-        """
+        """Every setting but the allowlisted launch URL belongs to the registration."""
         if resolved.external:
             return self._lti_1p3_external_settings(
                 external_config_from_selection(resolved.external_config_id),
@@ -918,11 +863,7 @@ class LtiConfiguration(models.Model):
 
     @staticmethod
     def _lti_1p3_external_settings(external):
-        """Return the launch settings one provider payload supplies.
-
-        Pure: the caller fetches the provider once and reuses it for the version, identity and
-        settings of the build.
-        """
+        """Pure, so the caller can fetch the provider once for version, identity and settings."""
         return _Lti13Settings(
             oidc_url=external.get('lti_1p3_oidc_url'),
             launch_url=external.get('lti_1p3_launch_url'),
@@ -947,25 +888,13 @@ class LtiConfiguration(models.Model):
         return block.lti_1p3_launch_url or launch_url
 
     def get_lti_advantage_ags_mode(self, resolved):
-        """
-        Return the Assignment and Grade Services mode one resolved placement uses.
-        """
         return self._lti_1p3_settings(resolved).ags_mode
 
     def get_lti_advantage_nrps_enabled(self, resolved):
-        """
-        Return whether Names and Role Provisioning Services one resolved placement uses.
-        """
         return self._lti_1p3_settings(resolved).nrps_enabled
 
     def _setup_lti_1p3_ags(self, consumer, settings, placement_settings=None, *, seed_declarative_line_item=True):
-        """Set up LTI 1.3 Advantage Assignment and Grades Services.
-
-        placement_settings is the resolved allowlist. The published block supplies the dates the
-        allowlist does not carry, and every value for the external mode.
-        seed_declarative_line_item is False for a branch the published callbacks do not serve, so
-        a preview never creates the shared row.
-        """
+        """A branch the published callbacks do not serve must not create the shared LineItem."""
         lti_advantage_ags_mode = settings.ags_mode
 
         if lti_advantage_ags_mode == self.LTI_ADVANTAGE_AGS_DISABLED:
@@ -1019,7 +948,7 @@ class LtiConfiguration(models.Model):
         )
 
     def _declarative_line_item_block(self):
-        """Return the published block whose content seeds the declarative LineItem, or None."""
+        """The published branch seeds the shared row, so draft edits never become the shared label."""
         if self.location is None:
             return None
         # pylint: disable=import-outside-toplevel
@@ -1027,10 +956,8 @@ class LtiConfiguration(models.Model):
         return load_published_xblock(self.location)
 
     def _setup_lti_1p3_deep_linking(self, consumer, settings):
-        """Set up LTI 1.3 Advantage Deep Linking.
-
-        A consumer that does not support the service is logged, not failed: the caller already
-        committed to this build.
+        """A consumer without the service is logged, not failed, because the caller already committed
+        to this build.
         """
         if not settings.deep_linking_enabled:
             return
@@ -1043,7 +970,8 @@ class LtiConfiguration(models.Model):
             log.exception("Error setting up LTI 1.3 Advantage Deep Linking: %s", exc)
 
     def _setup_lti_1p3_nrps(self, consumer, settings):
-        """Set up LTI 1.3 Advantage Names and Role Provisioning Services."""
+        """A consumer without the service is logged, not failed, for the same reason as Deep Linking.
+        """
         if not settings.nrps_enabled:
             return
         try:
@@ -1052,10 +980,8 @@ class LtiConfiguration(models.Model):
             log.exception("Error setting up LTI 1.3 Advantage Names and Role Provisioning Services: %s", exc)
 
     def _get_lti_1p3_consumer(self, resolved, *, seed_declarative_line_item=True):
-        """Return an LTI 1.3 consumer for one resolved reusable placement.
-
-        The registration supplies identity, keys, client ID and deployment ID. The passport table,
-        the derived foreign key and the block are never sources for a reusable placement.
+        """The passport table, derived foreign key and block are never identity sources for a reusable
+        placement.
         """
         settings = self._lti_1p3_settings(resolved)
         identity = resolved.configuration.get_runtime_identity()
@@ -1078,10 +1004,8 @@ class LtiConfiguration(models.Model):
         *,
         seed_declarative_line_item=True,
     ):
-        """Build one LTI 1.3 consumer and attach the Advantage services it enables.
-
-        placement_settings is present for a reusable placement. An external configuration omits it
-        and keeps its own block-sourced grading defaults.
+        """An external configuration keeps its block-sourced grading defaults and so passes no
+        placement settings.
         """
         consumer = build_lti_1p3_consumer(consumer_class, identity, settings)
 
@@ -1099,15 +1023,8 @@ class LtiConfiguration(models.Model):
 
     @function_trace('lti_consumer.models.LtiConfiguration.get_lti_consumer')
     def get_lti_consumer(self, resolved, *, seed_declarative_line_item=True):
-        """Return the consumer for one resolved placement.
-
-        resolved is the caller branch's resolution: published for learners and service callbacks,
-        draft for Studio preview. No stored selection, passport row or derived foreign key is
-        read, so a placement without a usable selection, registration or version cannot be
-        served; an external placement builds from the authored reference its resolution carries
-        and the provider that reference names. seed_declarative_line_item is False when the
-        published callbacks do not serve the caller's branch, so a preview never creates the
-        shared declarative LineItem.
+        """A placement without a usable selection, registration or version cannot be served, and a
+        preview must not create the shared LineItem.
         """
         if resolved.external:
             return self._get_external_consumer(
