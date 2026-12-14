@@ -32,11 +32,10 @@ from lti_consumer.utils import cache_lti_1p3_launch_data
 
 
 def make_published_block(usage_id, **attributes):
-    """Build the published branch of a placement, keyed to the placement's location.
+    """Build the published branch of a placement at the placement's own location.
 
-    Runtime reads take the block from the published branch, not from the placement row,
-    so launch and callback fixtures are real XBlock field values at that key. Only the
-    modulestore branch boundary is stubbed by each test class.
+    Runtime reads take the block from the published branch, not the placement row, so
+    fixtures author real field values there; only the modulestore boundary is stubbed.
     """
     block = make_xblock('lti_consumer', LtiConsumerXBlock, attributes)
     usage_key = UsageKey.from_string(str(usage_id))
@@ -478,7 +477,6 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         }
 
     def _valid_launch_params(self):
-        """Return the hints plus a complete, valid OIDC preflight response."""
         return {
             **self._launch_params(),
             "nonce": "nonce",
@@ -489,12 +487,9 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
 
     def test_the_placement_row_version_is_not_a_launch_authority(self):
         """
-        A placement row's stored version never decides a launch; the registration's does.
-
-        Before B1c the two versions had to agree and a mismatch was denied. The placement
-        row version is now derived bookkeeping, so a 1.3 registration behind a row stored
-        as 1.1 still launches, while a complete 1.1 registration behind a row stored as
-        1.3 is still denied as a non-1.3 launch, without a server error.
+        A placement row's stored version never decides a launch; the registration's does,
+        so a 1.3 registration behind a row stored as 1.1 still launches, while a complete
+        1.1 registration behind a row stored as 1.3 is denied as a non-1.3 launch.
         """
         self.config.version = LtiConfiguration.LTI_1P1
         self.config.save()
@@ -552,9 +547,8 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         """
         Malformed stored identity material is a typed incomplete denial, without a write.
 
-        The launch gate reports the resolver's incomplete registration; the reasons a
-        registration is unusable (here an invalid stored keyset) are validated by the
-        model tests that own get_runtime_identity.
+        The reasons a registration is unusable belong to the model tests that own
+        get_runtime_identity; the launch gate only reports the resolver's denial.
         """
         ReusableLtiConfiguration.objects.filter(pk=self.configuration.pk).update(
             lti_1p3_internal_public_jwk='not-json',
@@ -789,10 +783,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
     @patch('lti_consumer.plugin.views.track_event')
     def test_launch_telemetry_reports_the_resolved_version(self, track_event_mock):
         """
-        Launch telemetry names the version the placement resolved, not a derived row field.
-
-        The placement row's stored version is bookkeeping: the registration's version is
-        what the callback serves and what the tool is told.
+        Launch telemetry names the version the placement resolved, not the row's copy.
         """
         self.config.version = LtiConfiguration.LTI_1P1
         self.config.save()
@@ -841,8 +832,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         """
         Set up deep linking for data and mocking for testing.
 
-        Deep linking is a registration-owned service setting now, so it is enabled on the
-        registration rather than on block fields.
+        Deep linking is registration-owned, so it is enabled there, not on block fields.
         """
         self.configuration.lti_advantage_deep_linking_enabled = True
         self.configuration.save()

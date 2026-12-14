@@ -322,8 +322,8 @@ class LtiAgsViewSetLineItemTests(LtiAgsLineItemViewSetTestCase):
 
     def test_create_lineitem_ags_disabled(self):
         """
-        Test that reading and creating LineItems return 403 when AGS is disabled on the
-        registration, even with a correctly scoped token, and that no row is written.
+        AGS is owned by the registration, so disabling it there denies reads and writes
+        alike, with no row written.
         """
         self.configuration.lti_advantage_ags_mode = 'disabled'
         self.configuration.save()
@@ -453,8 +453,7 @@ class LtiAgsViewSetScoresTests(LtiAgsLineItemViewSetTestCase):
 
     def test_create_score_ags_disabled(self):
         """
-        Test that Score creation returns 403 and publishes no grade when AGS
-        is disabled on the registration, even with a correctly scoped token.
+        AGS is a registration setting here too, so a disabled registration takes no score.
         """
         self.configuration.lti_advantage_ags_mode = 'disabled'
         self.configuration.save()
@@ -654,7 +653,7 @@ class LtiAgsViewSetScoresTests(LtiAgsLineItemViewSetTestCase):
     @patch('lti_consumer.lti_xblock.timezone')
     def test_xblock_grade_publish_accept_passed_due_date(self, timezone_patcher):
         """
-        Test grade publish after due date when the registration accepts late grades.
+        Late grades publish because the registration accepts them, not the block.
         """
         # Return block bypassing LMS API
         self._compat_mock.load_block_as_user.return_value = self.xblock
@@ -679,7 +678,6 @@ class LtiAgsViewSetScoresTests(LtiAgsLineItemViewSetTestCase):
 
         The raw block fields conflict on purpose: the registration says graded with a
         weight of 2, while the block still carries an ungraded, weight-7 legacy value.
-        Publication follows the resolved settings.
         """
         self._compat_mock.load_block_as_user.return_value = self.xblock
         self._compat_mock.get_user_from_external_user_id.return_value = 'user_mock'

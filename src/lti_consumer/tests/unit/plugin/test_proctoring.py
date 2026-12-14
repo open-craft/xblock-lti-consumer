@@ -26,11 +26,11 @@ from lti_consumer.utils import get_data_from_cache
 
 
 def make_published_block(usage_id, **attributes):
-    """Build the published branch of one placement, keyed to the placement's location.
+    """Build the published branch of one placement at the placement's own location.
 
     A proctoring callback resolves the published branch, not the placement row, so each
-    fixture is a block at the placement's own key whose selection names the registration
-    under test. Only the modulestore branch boundary is stubbed.
+    fixture names its registration as a real field value; only the modulestore boundary
+    is stubbed.
     """
     block = make_xblock('lti_consumer', LtiConsumerXBlock, attributes)
     usage_key = UsageKey.from_string(str(usage_id))
@@ -197,9 +197,8 @@ class TestLti1p3ProctoringStartProctoringAssessmentEndpoint(TestBaseWithPatch):
         """
         Tests that an inactive registration refuses the proctoring launch.
 
-        An inactive registration is now an unresolved-selection denial, so the callback
-        answers 404 like every other placement-resolution failure. The request is still
-        refused before any cache, signal or assessment work happens.
+        The refusal happens before any cache, signal or assessment work, and answers 404
+        like every other placement-resolution failure.
         """
         self.lti_config.reusable_configuration.is_active = False
         self.lti_config.reusable_configuration.save()
