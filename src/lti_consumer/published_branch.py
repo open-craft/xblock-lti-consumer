@@ -1,0 +1,62 @@
+"""LTI 1.3 callbacks use published settings, so a divergent draft cannot complete a launch."""
+
+import logging
+
+from lti_consumer.plugin import compat
+
+log = logging.getLogger(__name__)
+
+# Placement PII field paired with the registration field that stores it.
+PII_SHARING_SELECTIONS = (
+    ('ask_to_send_username', 'pii_share_username'),
+    ('ask_to_send_full_name', 'pii_share_full_name'),
+    ('ask_to_send_email', 'pii_share_email'),
+)
+
+
+def is_already_published(block):
+    """A runtime that already serves published content needs no comparison."""
+    try:
+        return compat.serves_the_published_branch(block)
+    except Exception:  # pylint: disable=broad-except
+        log.warning(
+            "Could not read the modulestore branch setting; treating this branch as a draft.",
+            exc_info=True,
+        )
+        return False
+
+
+def serves_published(block, resolved):
+    """An override stored on the draft counts even when it equals the registration default."""
+    if is_already_published(block):
+        return True
+    try:
+        published = compat.load_published_xblock(block.scope_ids.usage_id)
+    except Exception:  # pylint: disable=broad-except
+        log.warning("Could not load the published branch of %s", block.scope_ids.usage_id, exc_info=True)
+        return False
+    if published is None:
+        return False
+    # pylint: disable=import-outside-toplevel
+    from lti_consumer.resolver import PLACEMENT_OVERRIDE_ALLOWLIST
+    if (getattr(published, 'config_type', None) == 'external') != resolved.external:
+        return False
+    if not resolved.external:
+        published_overrides = published.placement_overrides or {}
+        overrides = block.placement_overrides or {}
+        return (
+            str(published.reusable_configuration_id or '').strip().lower() ==
+            str(block.reusable_configuration_id or '').strip().lower() and
+            all(
+                published_overrides.get(name) == overrides.get(name)
+                for name in PLACEMENT_OVERRIDE_ALLOWLIST
+            )
+        )
+    return all(
+        getattr(published, name, None) == getattr(block, name, None)
+        for name in (
+            'external_config',
+            *PLACEMENT_OVERRIDE_ALLOWLIST,
+            *(block_field for block_field, _ in PII_SHARING_SELECTIONS),
+        )
+    )
