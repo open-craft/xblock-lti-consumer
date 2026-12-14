@@ -563,14 +563,11 @@ class IneligibleActorVisibilityTests(NoPlatformFactsMixin, GlobalStaffPatchMixin
 
 
 class DestinationCoverageTests(SimpleTestCase):
-    """Destination coverage is an actor-independent property of the stored Creation Context.
-
-    The predicate is the one rule the import path, the paste preflight, the picker and the
-    placement resolver share, so it takes no actor and reads no platform fact.
+    """Shared by import, paste preflight, picker and resolver, so it takes no actor and reads no
+    platform fact.
     """
 
     def configuration(self, context_type='site', context_key=''):
-        """Return an unsaved row carrying only the stored Creation Context fields."""
         return ReusableLtiConfiguration(context_type=context_type, context_key=context_key)
 
     def test_site_context_covers_every_destination_course(self):
