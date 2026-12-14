@@ -51,9 +51,11 @@ What is supported:
 """
 
 import logging
+import math
 import re
 import urllib.parse
 from collections import namedtuple
+from copy import deepcopy
 from importlib import import_module
 
 import bleach
@@ -62,7 +64,7 @@ from django.utils import timezone
 from web_fragments.fragment import Fragment
 from webob import Response
 from xblock.core import List, Scope, String, XBlock
-from xblock.fields import Boolean, Float, Integer
+from xblock.fields import EXPLICITLY_SET, Boolean, Dict, Float, Integer
 from xblock.validation import ValidationMessage
 
 try:
@@ -74,6 +76,7 @@ except ModuleNotFoundError:  # For backward compatibility with releases older th
 
 from .data import Lti1p3LaunchData
 from .exceptions import LtiError, ReusableConfigurationUnavailable
+from .fields import declared_field, read_authored
 from .filters import get_external_config_from_filter
 from .lti_1p1.consumer import LTI_PARAMETERS, LtiConsumer1p1, parse_result_json
 from .lti_1p1.oauth import log_authorization_header
@@ -180,6 +183,14 @@ def launch_error_response(error_msg, status_code):
     return Response(template, status=status_code, content_type='text/html')
 
 
+_OVERRIDE_VALUE_TYPES = (
+    (Boolean, 'a boolean'),
+    (Float, 'a number'),
+    (Integer, 'a whole number'),
+    (List, 'a list'),
+    (String, 'a string'),
+)
+
 LaunchTargetOption = namedtuple('LaunchTargetOption', ['display_name', 'value'])
 
 
@@ -190,6 +201,97 @@ class LaunchTarget:
     IFRAME = LaunchTargetOption('Inline', 'iframe')
     MODAL = LaunchTargetOption('Modal', 'modal')
     NEW_WINDOW = LaunchTargetOption('New Window', 'new_window')
+
+
+class ConfigurationReference(String):
+    """Preserve explicit assignments even when equal to a cached blank default."""
+
+    def __set__(self, xblock, value):
+        super().__set__(xblock, value)
+        self._mark_dirty(xblock, EXPLICITLY_SET)
+
+
+def _override_entry_error(key, item):
+    """Return why one authored override is not usable, or None.
+
+    Each allowlisted value must match the type its block field declares and satisfy its
+    declared choices or bounds, and a numeric value must be finite. Values are checked, never
+    coerced, so an explicit falsy override ('', False, 0, []) stays as authored. A key outside
+    the allowlist is inert.
+    """
+    # pylint: disable=import-outside-toplevel
+    from lti_consumer.resolver import PLACEMENT_OVERRIDE_ALLOWLIST
+
+    if not isinstance(key, str):
+        return "placement_overrides keys must be strings"
+    if key not in PLACEMENT_OVERRIDE_ALLOWLIST:
+        return None
+    if item is None:
+        return "Remove an override key to inherit; None is not an override"
+
+    field = getattr(LtiConsumerXBlock, key, None)
+    for field_class, description in _OVERRIDE_VALUE_TYPES:
+        if not isinstance(field, field_class):
+            continue
+        if field_class is Boolean:
+            valid = isinstance(item, bool)
+        elif field_class is Float:
+            valid = isinstance(item, (int, float)) and not isinstance(item, bool)
+            if valid and isinstance(item, float) and not math.isfinite(item):
+                return f"The {key} override must be a finite number."
+            minimum = field.values.get('min') if isinstance(field.values, dict) else None
+            if valid and minimum is not None and item < minimum:
+                return f"The {key} override must be at least {minimum}."
+        elif field_class is Integer:
+            valid = isinstance(item, int) and not isinstance(item, bool)
+        elif field_class is List:
+            valid = isinstance(item, list)
+            if valid and key == 'custom_parameters':
+                valid = all(map(is_valid_custom_parameter, item))
+        else:
+            valid = isinstance(item, str)
+        if not valid:
+            return f"The {key} override must be {description}."
+        choices = field.values if isinstance(field.values, (list, tuple)) else ()
+        if choices and item not in {option['value'] for option in choices}:
+            return f"The {key} override must be one of: {', '.join(option['value'] for option in choices)}."
+        return None
+    return None
+
+
+class PlacementOverrides(Dict):
+    """An authored override map: absent keys inherit, null values never do."""
+
+    def enforce_type(self, value):
+        """Validate an authored, imported, saved or exported map."""
+        value = super().enforce_type(value)
+        if value is None:
+            raise ValueError("placement_overrides must be a dictionary, not None")
+        for key, item in value.items():
+            error = _override_entry_error(key, item)
+            if error:
+                raise ValueError(error)
+        return value
+
+    to_json = enforce_type
+
+    def from_json(self, value):
+        """Return the stored entries this placement can serve, without raising.
+
+        A map persisted before this validation existed is filtered: an unusable entry is dropped,
+        so that key inherits the registration default.
+        """
+        if not isinstance(value, dict):
+            log.warning("Ignoring a stored placement_overrides value that is not a dictionary.")
+            return {}
+        usable = {}
+        for key, item in value.items():
+            error = _override_entry_error(key, item)
+            if error is None:
+                usable[key] = item
+            else:
+                log.warning("Ignoring a stored placement override that is not usable: %s", error)
+        return usable
 
 
 @XBlock.needs('i18n')
@@ -326,6 +428,19 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         display_name=_("LTI Reusability ID"),
         scope=Scope.settings,
         help=_("Enter the ID of an existing reusable tool configuration."),
+    )
+
+    reusable_configuration_id = ConfigurationReference(
+        display_name=_("Reusable configuration ID"),
+        scope=Scope.settings,
+        default="",
+        help=_("The selected registration's passport ID. Blank means no selection."),
+    )
+
+    placement_overrides = PlacementOverrides(
+        scope=Scope.settings,
+        default={},
+        enforce_type=True,
     )
 
     # LTI 1.3 fields
@@ -1986,6 +2101,40 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             'lti_2_0_result_rest_handler': 'result_service_url'
         }
         return getattr(self, mapping[service_name])
+
+    @classmethod
+    def parse_xml(cls, node, runtime, keys):
+        """Read the legacy reference only when the canonical attribute is absent."""
+        node = deepcopy(node)
+        legacy_reference = node.attrib.pop("lti_1p3_passport_id", None)
+        if "reusable_configuration_id" not in node.attrib and legacy_reference is not None:
+            node.set("reusable_configuration_id", legacy_reference)
+        return super().parse_xml(node, runtime, keys)
+
+    def _add_field(self, node, field_name, field):
+        """Write the canonical reference and drop the legacy UUID and key material.
+
+        A stored canonical value wins, blank included; otherwise a stored legacy marker supplies
+        the selection under the canonical attribute name. Nothing is rewritten.
+        """
+        if field_name == "lti_1p3_passport_id":
+            self._export_legacy_reference(node)
+            return
+        if field_name == "lti_1p3_tool_public_key":
+            return
+        super()._add_field(node, field_name, field)
+
+    def _export_legacy_reference(self, node):
+        """Write a stored legacy reference as the canonical attribute unless one is stored.
+
+        Mirrors parse_xml: the canonical attribute decides, and the legacy one only fills in for
+        content that has not been converted. No field is assigned.
+        """
+        canonical = declared_field(self, "reusable_configuration_id")
+        if canonical.is_set_on(self):
+            return
+        legacy_reference = read_authored(self, "lti_1p3_passport_id")
+        node.set("reusable_configuration_id", canonical.to_string(legacy_reference))
 
     def index_dictionary(self):
         """
