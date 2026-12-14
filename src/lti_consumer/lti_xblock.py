@@ -212,13 +212,7 @@ class ConfigurationReference(String):
 
 
 def _override_entry_error(key, item):
-    """Return why one authored override is not usable, or None.
-
-    Each allowlisted value must match the type its block field declares and satisfy its
-    declared choices or bounds, and a numeric value must be finite. Values are checked, never
-    coerced, so an explicit falsy override ('', False, 0, []) stays as authored. A key outside
-    the allowlist is inert.
-    """
+    """Values are checked, never coerced, so an explicit falsy override stays as authored."""
     # pylint: disable=import-outside-toplevel
     from lti_consumer.resolver import PLACEMENT_OVERRIDE_ALLOWLIST
 
@@ -263,7 +257,6 @@ class PlacementOverrides(Dict):
     """An authored override map: absent keys inherit, null values never do."""
 
     def enforce_type(self, value):
-        """Validate an authored, imported, saved or exported map."""
         value = super().enforce_type(value)
         if value is None:
             raise ValueError("placement_overrides must be a dictionary, not None")
@@ -276,11 +269,7 @@ class PlacementOverrides(Dict):
     to_json = enforce_type
 
     def from_json(self, value):
-        """Return the stored entries this placement can serve, without raising.
-
-        A map persisted before this validation existed is filtered: an unusable entry is dropped,
-        so that key inherits the registration default.
-        """
+        """Entries persisted before validation existed are dropped, so that key inherits."""
         if not isinstance(value, dict):
             log.warning("Ignoring a stored placement_overrides value that is not a dictionary.")
             return {}
@@ -2112,10 +2101,8 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         return super().parse_xml(node, runtime, keys)
 
     def _add_field(self, node, field_name, field):
-        """Write the canonical reference and drop the legacy UUID and key material.
-
-        A stored canonical value wins, blank included; otherwise a stored legacy marker supplies
-        the selection under the canonical attribute name. Nothing is rewritten.
+        """A stored canonical value wins, blank included; otherwise a stored legacy marker supplies the
+        selection under the canonical attribute name.
         """
         if field_name == "lti_1p3_passport_id":
             self._export_legacy_reference(node)
@@ -2125,11 +2112,7 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         super()._add_field(node, field_name, field)
 
     def _export_legacy_reference(self, node):
-        """Write a stored legacy reference as the canonical attribute unless one is stored.
-
-        Mirrors parse_xml: the canonical attribute decides, and the legacy one only fills in for
-        content that has not been converted. No field is assigned.
-        """
+        """Mirrors parse_xml: the legacy reference only fills in for content that has not been converted."""
         canonical = declared_field(self, "reusable_configuration_id")
         if canonical.is_set_on(self):
             return
