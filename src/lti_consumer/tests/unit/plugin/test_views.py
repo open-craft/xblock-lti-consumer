@@ -9,7 +9,6 @@ from unittest.mock import Mock, patch
 import ddt
 import jwt
 from Cryptodome.PublicKey import RSA
-from django.template.loader import render_to_string
 from django.urls import reverse
 from edx_django_utils.cache import TieredCache, get_cache_key
 from jwt.api_jwk import PyJWK
@@ -32,6 +31,32 @@ from lti_consumer.tests.test_utils import TestBaseWithPatch, make_reusable_confi
 from lti_consumer.utils import cache_lti_1p3_launch_data
 
 
+def make_published_block(usage_id, **attributes):
+    """Build the published branch of a placement, keyed to the placement's location.
+
+    Runtime reads take the block from the published branch, not from the placement row,
+    so launch and callback fixtures are real XBlock field values at that key. Only the
+    modulestore branch boundary is stubbed by each test class.
+    """
+    block = make_xblock('lti_consumer', LtiConsumerXBlock, attributes)
+    usage_key = UsageKey.from_string(str(usage_id))
+    block.scope_ids = block.scope_ids._replace(usage_id=usage_key, def_id=usage_key)
+    return block
+
+
+def serve_published(blocks):
+    """Patch the resolver's published-branch loader to serve the given blocks by key.
+
+    A key with no published block returns None, exactly as the platform adapter does, so
+    the resolver's MissingPublishedBlock denial is exercised instead of mocked away.
+    """
+    published = {str(key): block for key, block in blocks.items()}
+    return patch(
+        'lti_consumer.resolver.compat.load_published_xblock',
+        side_effect=lambda usage_key: published.get(str(usage_key)),
+    )
+
+
 @ddt.ddt
 class TestLti1p3KeysetEndpoint(TestBaseWithPatch):
     """
@@ -45,13 +70,22 @@ class TestLti1p3KeysetEndpoint(TestBaseWithPatch):
         self.url = f'/lti_consumer/v1/public_keysets/{self.location}'
 
         # Set up LTI Configuration; runtime keys live on the reusable registration.
-        self.configuration = make_reusable_configuration()
+        self.configuration = make_reusable_configuration(
+            lti_1p3_launch_url='http://tool.example/launch',
+        )
         self.lti_config = LtiConfiguration.objects.create(
             version=LtiConfiguration.LTI_1P3,
-            config_store=LtiConfiguration.CONFIG_ON_XBLOCK,
+            config_store=LtiConfiguration.CONFIG_ON_DB,
             location=UsageKey.from_string(self.location),
             reusable_configuration=self.configuration,
         )
+        self.published_block = make_published_block(
+            self.location,
+            reusable_configuration_id=str(self.configuration.passport_id),
+        )
+        published_patcher = serve_published({self.location: self.published_block})
+        self.addCleanup(published_patcher.stop)
+        published_patcher.start()
 
     def test_public_keyset_endpoint(self):
         """
@@ -103,6 +137,22 @@ class TestLti1p3KeysetEndpoint(TestBaseWithPatch):
         self.configuration.refresh_from_db()
         self.assertEqual(self.configuration.lti_1p3_internal_public_jwk, stored_jwk)
 
+    def test_an_inactive_placement_still_publishes_its_keyset(self):
+        """
+        The usage route keeps an inactive registration's keyset for issued messages.
+
+        Deactivation denies new launches and new access tokens; it does not stop a
+        message already issued from being verified.
+        """
+        self.configuration.is_active = False
+        self.configuration.save()
+        stored_jwk = self.configuration.lti_1p3_internal_public_jwk
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.content.decode('utf-8')), json.loads(stored_jwk))
+
     def test_an_unassigned_version_is_denied(self):
         """
         A NULL stored version has no keyset instead of borrowing a placement's version.
@@ -120,6 +170,7 @@ class TestLti1p3KeysetEndpoint(TestBaseWithPatch):
         """
         orphan = make_reusable_configuration(name='Orphan row')
         before = ReusableLtiConfiguration.objects.count()
+        self.published_block.reusable_configuration_id = ''
         self.lti_config.reusable_configuration = None
         self.lti_config.save()
 
@@ -162,25 +213,108 @@ class TestLti1p3KeysetEndpoint(TestBaseWithPatch):
         self.assertEqual(response.status_code, 404)
         self.assertEqual(response.content, b'')
 
-    @patch('lti_consumer.plugin.views.get_external_config_from_filter')
+    def test_a_placement_without_a_launch_url_still_publishes_its_keyset(self):
+        """
+        A keyset read needs the published selection, its coverage and the identity, not a
+        launch URL: a registration that cannot launch yet is still verifiable.
+        """
+        ReusableLtiConfiguration.objects.filter(pk=self.configuration.pk).update(lti_1p3_launch_url='')
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            json.loads(response.content.decode('utf-8')),
+            json.loads(self.configuration.lti_1p3_internal_public_jwk),
+        )
+
+    def test_the_location_route_still_requires_destination_coverage(self):
+        """
+        Coverage is a binding check: an out-of-course registration publishes no keyset.
+        """
+        self.configuration.context_type = 'course'
+        self.configuration.context_key = 'course-v1:Other+Course+Run'
+        self.configuration.save()
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 404)
+
+    @patch('lti_consumer.models.get_external_config_from_filter')
     def test_an_external_placement_publishes_the_external_keyset(self, filter_mock):
         """
         The location route keeps an external configuration's own identity source.
+
+        The provider is the one the published content authors; the row's stored copy is
+        stale and cannot publish another tool's key.
         """
         external_jwk = {'keys': [{'kid': 'external-key'}]}
         filter_mock.return_value = {'version': LtiConfiguration.LTI_1P3, 'lti_1p3_public_jwk': external_jwk}
         placement = LtiConfiguration.objects.create(
             version=LtiConfiguration.LTI_1P3,
             config_store=LtiConfiguration.CONFIG_EXTERNAL,
-            external_id='test:external',
+            external_id='stale:provider',
             location='block-v1:course+test+2020+type@problem+block@external-keyset',
         )
+        external_block = make_published_block(
+            placement.location,
+            config_type='external',
+            external_config='authored:provider',
+        )
 
-        response = self.client.get(f'/lti_consumer/v1/public_keysets/{placement.location}')
+        with serve_published({placement.location: external_block}):
+            response = self.client.get(f'/lti_consumer/v1/public_keysets/{placement.location}')
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(json.loads(response.content.decode('utf-8')), external_jwk)
-        filter_mock.assert_called_once_with({}, 'test:external')
+        filter_mock.assert_called_once_with({}, 'authored:provider')
+
+    @patch('lti_consumer.models.get_external_config_from_filter')
+    def test_an_unversioned_external_provider_publishes_the_keyset_its_branch_serves(self, filter_mock):
+        """
+        A provider that omits its version is served as the authored version says.
+
+        The stale row column says 1.1; the authored branch says 1.3, so the key that signs
+        this placement's launches stays published.
+        """
+        external_jwk = {'keys': [{'kid': 'external-key'}]}
+        filter_mock.return_value = {'lti_1p3_public_jwk': external_jwk}
+        placement = LtiConfiguration.objects.create(
+            version=LtiConfiguration.LTI_1P1,
+            config_store=LtiConfiguration.CONFIG_EXTERNAL,
+            external_id='authored:provider',
+            location='block-v1:course+test+2020+type@problem+block@external-unversioned',
+        )
+        external_block = make_published_block(
+            placement.location,
+            config_type='external',
+            external_config='authored:provider',
+            lti_version=LtiConfiguration.LTI_1P3,
+        )
+
+        with serve_published({placement.location: external_block}):
+            response = self.client.get(f'/lti_consumer/v1/public_keysets/{placement.location}')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.content.decode('utf-8')), external_jwk)
+
+    def test_an_external_placement_without_an_authored_provider_is_denied(self):
+        """A placement with no authored provider reference publishes no keyset."""
+        placement = LtiConfiguration.objects.create(
+            version=LtiConfiguration.LTI_1P3,
+            config_store=LtiConfiguration.CONFIG_EXTERNAL,
+            external_id='stale:provider',
+            location='block-v1:course+test+2020+type@problem+block@external-no-selection',
+        )
+        external_block = make_published_block(placement.location, config_type='external')
+
+        with serve_published({placement.location: external_block}), patch(
+            'lti_consumer.models.get_external_config_from_filter',
+        ) as provider:
+            response = self.client.get(f'/lti_consumer/v1/public_keysets/{placement.location}')
+
+        self.assertEqual(response.status_code, 404)
+        provider.assert_not_called()
 
     def test_invalid_usage_key(self):
         """
@@ -261,22 +395,27 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
 
         self.location = 'block-v1:course+test+2020+type@problem+block@test'
         self.url = '/lti_consumer/v1/launch/'
-        self.configuration = make_reusable_configuration(lti_1p3_client_id='launch-client-id')
+        self.configuration = make_reusable_configuration(
+            lti_1p3_client_id='launch-client-id',
+            lti_1p3_launch_url='http://tool.example/launch',
+            lti_1p3_oidc_url='http://tool.example/oidc',
+            lti_1p3_redirect_uris=["https://tool.example", "http://tool.example/launch"],
+        )
         self.config = LtiConfiguration(
             version=LtiConfiguration.LTI_1P3,
             location=self.location,
             config_store=LtiConfiguration.CONFIG_ON_DB,
-            lti_1p3_redirect_uris=["https://tool.example", "http://tool.example/launch"],
             reusable_configuration=self.configuration,
         )
         self.config.save()
 
-        self.xblock_attributes = {
-            'lti_version': 'lti_1p3',
-            'lti_1p3_launch_url': 'http://tool.example/launch',
-            'lti_1p3_oidc_url': 'http://tool.example/oidc',
-        }
-        self.xblock = make_xblock('lti_consumer', LtiConsumerXBlock, self.xblock_attributes)
+        self.xblock = make_published_block(
+            self.location,
+            reusable_configuration_id=str(self.configuration.passport_id),
+        )
+        published_patcher = serve_published({self.location: self.xblock})
+        self.addCleanup(published_patcher.stop)
+        published_patcher.start()
 
         self.launch_data = Lti1p3LaunchData(
             user_id="1",
@@ -311,9 +450,12 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
 
     def test_invalid_lti_version(self):
         """
-        Check that a LTI 1.1 tool accessing this endpoint is returned a 404.
+        Check that a complete LTI 1.1 registration is returned a 404 by the 1.3 gate.
         """
         self.configuration.version = ReusableLtiConfiguration.LTI_1P1
+        self.configuration.lti_1p1_launch_url = 'http://tool.example/1p1-launch'
+        self.configuration.lti_1p1_client_key = 'registration-key'
+        self.configuration.lti_1p1_client_secret = 'registration-secret'
         self.configuration.save()
 
         response = self.client.get(
@@ -335,34 +477,56 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
             "lti_message_hint": self.launch_data_key,
         }
 
-    @ddt.data(
-        (LtiConfiguration.LTI_1P1, LtiConfiguration.LTI_1P3, 400, 'Error preparing LTI 1.3 launch'),
-        (LtiConfiguration.LTI_1P3, LtiConfiguration.LTI_1P1, 404, 'not LTI 1.3'),
-    )
-    @ddt.unpack
-    def test_version_mismatch_is_denied_without_a_server_error(
-        self, placement_version, configuration_version, expected_status, expected_text,
-    ):
+    def _valid_launch_params(self):
+        """Return the hints plus a complete, valid OIDC preflight response."""
+        return {
+            **self._launch_params(),
+            "nonce": "nonce",
+            "state": "state_test_123",
+            "redirect_uri": "https://tool.example",
+            "client_id": self.configuration.lti_1p3_client_id,
+        }
+
+    def test_the_placement_row_version_is_not_a_launch_authority(self):
         """
-        A placement/catalog version mismatch is a controlled denial in either direction.
+        A placement row's stored version never decides a launch; the registration's does.
+
+        Before B1c the two versions had to agree and a mismatch was denied. The placement
+        row version is now derived bookkeeping, so a 1.3 registration behind a row stored
+        as 1.1 still launches, while a complete 1.1 registration behind a row stored as
+        1.3 is still denied as a non-1.3 launch, without a server error.
         """
-        self.config.version = placement_version
+        self.config.version = LtiConfiguration.LTI_1P1
         self.config.save()
-        self.configuration.version = configuration_version
-        self.configuration.save()
 
-        response = self.client.get(self.url, self._launch_params())
+        response = self.client.get(self.url, self._valid_launch_params())
 
-        self.assertEqual(response.status_code, expected_status)
-        self.assertContains(response, expected_text, status_code=expected_status)
+        self.assertEqual(response.status_code, 200)
         self.config.refresh_from_db()
         self.configuration.refresh_from_db()
-        self.assertEqual(self.config.version, placement_version)
-        self.assertEqual(self.configuration.version, configuration_version)
+        self.assertEqual(self.config.version, LtiConfiguration.LTI_1P1)
+        self.assertEqual(self.configuration.version, ReusableLtiConfiguration.LTI_1P3)
+
+        self.configuration.version = ReusableLtiConfiguration.LTI_1P1
+        self.configuration.lti_1p1_launch_url = 'http://tool.example/1p1-launch'
+        self.configuration.lti_1p1_client_key = 'registration-key'
+        self.configuration.lti_1p1_client_secret = 'registration-secret'
+        self.configuration.save()
+        self.config.version = LtiConfiguration.LTI_1P3
+        self.config.save()
+
+        response = self.client.get(self.url, self._valid_launch_params())
+
+        self.assertEqual(response.status_code, 404)
+        self.assertContains(response, 'not LTI 1.3', status_code=404)
+        self.config.refresh_from_db()
+        self.configuration.refresh_from_db()
+        self.assertEqual(self.config.version, LtiConfiguration.LTI_1P3)
+        self.assertEqual(self.configuration.version, ReusableLtiConfiguration.LTI_1P1)
 
     def test_unassigned_version_is_denied(self):
         """
-        Check that a NULL stored version refuses the launch instead of guessing one.
+        Check that a registration with no version refuses the launch instead of guessing.
         """
         self.configuration.version = None
         self.configuration.save()
@@ -370,7 +534,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         response = self.client.get(self.url, self._launch_params())
 
         self.assertEqual(response.status_code, 404)
-        self.assertContains(response, 'unassigned', status_code=404)
+        self.assertContains(response, 'no usable LTI version', status_code=404)
 
     def test_inactive_configuration_is_denied(self):
         """
@@ -386,7 +550,11 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
 
     def test_an_incomplete_configuration_is_denied_without_writes(self):
         """
-        Check that malformed stored identity material denies without a write.
+        Malformed stored identity material is a typed incomplete denial, without a write.
+
+        The launch gate reports the resolver's incomplete registration; the reasons a
+        registration is unusable (here an invalid stored keyset) are validated by the
+        model tests that own get_runtime_identity.
         """
         ReusableLtiConfiguration.objects.filter(pk=self.configuration.pk).update(
             lti_1p3_internal_public_jwk='not-json',
@@ -396,19 +564,12 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
             response = self.client.get(self.url, self._launch_params())
             save_mock.assert_not_called()
 
-        expected_error = (
-            f"Error preparing LTI 1.3 launch for resource with resource_link_id "
-            f"{self.launch_data.resource_link_id}: The stored public keyset is not valid JSON."
-        )
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(
-            response.content.decode(),
-            render_to_string('html/lti_launch_error.html', {'error_msg': expected_error}),
-        )
+        self.assertEqual(response.status_code, 404)
+        self.assertContains(response, 'incomplete', status_code=404)
 
     def test_null_version_denies_a_launch_even_for_an_lti_1p1_placement(self):
         """
-        Check that the stored version gate is not bypassed for an LTI 1.1 placement.
+        Check that the registration's version gate is not bypassed for a 1.1-shaped row.
         """
         self.configuration.version = None
         self.configuration.save()
@@ -418,7 +579,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         response = self.client.get(self.url, self._launch_params())
 
         self.assertEqual(response.status_code, 404)
-        self.assertContains(response, 'unassigned', status_code=404)
+        self.assertContains(response, 'no usable LTI version', status_code=404)
 
     def test_an_unbound_placement_is_denied_without_the_retained_table(self):
         """
@@ -432,6 +593,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
             lti_1p3_tool_public_key=self.configuration.lti_1p3_tool_public_key,
         )
         before = ReusableLtiConfiguration.objects.count()
+        self.xblock.reusable_configuration_id = ''
         self.config.reusable_configuration = None
         self.config.lti_1p3_passport_id = passport.pk
         self.config.save()
@@ -439,7 +601,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         response = self.client.get(self.url, self._launch_params())
 
         self.assertEqual(response.status_code, 404)
-        self.assertContains(response, 'no reusable configuration bound', status_code=404)
+        self.assertContains(response, 'no reusable configuration selected', status_code=404)
         self.config.refresh_from_db()
         self.assertIsNone(self.config.reusable_configuration_id)
         self.assertEqual(ReusableLtiConfiguration.objects.count(), before)
@@ -454,7 +616,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
             "nonce": "nonce-value",
             "state": "hello-world",
             "redirect_uri": "https://tool.example",
-            "client_id": self.config.lti_1p3_client_id,
+            "client_id": self.configuration.lti_1p3_client_id,
             "login_hint": self.launch_data.user_id,
             "lti_message_hint": self.launch_data_key,
         }
@@ -597,7 +759,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
             "nonce": "nonce-value",
             "state": "hello-world",
             "redirect_uri": "https://tool.example",
-            "client_id": self.config.lti_1p3_client_id,
+            "client_id": self.configuration.lti_1p3_client_id,
             "login_hint": self.launch_data.user_id,
             "lti_message_hint": self.launch_data_key
         }
@@ -607,6 +769,45 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         content = response.content.decode('utf-8')
         self.assertIn("state", content)
         self.assertIn("hello-world", content)
+
+    def test_a_blank_external_configuration_id_is_denied(self):
+        """
+        A row with no external configuration ID is a misconfigured launch, not a 500.
+        """
+        self.xblock.config_type = 'external'
+        self.xblock.external_config = ''
+        self.config.config_store = LtiConfiguration.CONFIG_EXTERNAL
+        self.config.external_id = ''
+        self.config.save()
+
+        with patch('lti_consumer.models.get_external_config_from_filter') as provider:
+            response = self.client.get(self.url, self._valid_launch_params())
+
+        self.assertEqual(response.status_code, 404)
+        provider.assert_not_called()
+
+    @patch('lti_consumer.plugin.views.track_event')
+    def test_launch_telemetry_reports_the_resolved_version(self, track_event_mock):
+        """
+        Launch telemetry names the version the placement resolved, not a derived row field.
+
+        The placement row's stored version is bookkeeping: the registration's version is
+        what the callback serves and what the tool is told.
+        """
+        self.config.version = LtiConfiguration.LTI_1P1
+        self.config.save()
+
+        response = self.client.get(self.url, self._valid_launch_params())
+
+        self.assertEqual(response.status_code, 200)
+        track_event_mock.assert_called_once_with(
+            'xblock.launch_request',
+            {
+                'lti_version': ReusableLtiConfiguration.LTI_1P3,
+                'user_roles': 'student',
+                'launch_url': 'https://tool.example',
+            },
+        )
 
     def test_launch_callback_endpoint_fails(self):
         """
@@ -627,7 +828,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
             side_effect=PreflightRequestValidationFailure()
         ):
             params = {
-                "client_id": self.config.lti_1p3_client_id,
+                "client_id": self.configuration.lti_1p3_client_id,
                 "redirect_ur": "http://tool.example/launch",
                 "state": "state_test_123",
                 "login_hint": self.launch_data.user_id,
@@ -639,9 +840,12 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
     def _setup_deep_linking(self, user_role='staff'):
         """
         Set up deep linking for data and mocking for testing.
+
+        Deep linking is a registration-owned service setting now, so it is enabled on the
+        registration rather than on block fields.
         """
-        self.config.config_store = LtiConfiguration.CONFIG_ON_XBLOCK
-        self.config.save()
+        self.configuration.lti_advantage_deep_linking_enabled = True
+        self.configuration.save()
 
         self.compat.get_user_role.return_value = user_role
         mock_user_service = Mock()
@@ -653,9 +857,6 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         self.xblock.course.display_name_with_default = 'course_display_name'
         self.xblock.course.display_org_with_default = 'course_display_org'
 
-        # Enable deep linking
-        self.xblock.lti_advantage_deep_linking_enabled = True
-
     def test_launch_callback_endpoint_deep_linking(self):
         """
         Test the LTI 1.3 callback endpoint for deep linking requests.
@@ -663,7 +864,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         self._setup_deep_linking(user_role='staff')
 
         params = {
-            "client_id": self.config.lti_1p3_client_id,
+            "client_id": self.configuration.lti_1p3_client_id,
             "redirect_uri": "http://tool.example/launch",
             "state": "state_test_123",
             "nonce": "nonce",
@@ -689,22 +890,14 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         deep_link_url = "http://tool.example/lti-advantage-select"
         self._setup_deep_linking(user_role='staff')
 
-        self.xblock.config_type = 'database'
-
-        LtiConfiguration.objects.filter(id=self.config.id).update(
-            location=self.xblock.scope_ids.usage_id,
-            version=LtiConfiguration.LTI_1P3,
-            config_store=LtiConfiguration.CONFIG_ON_DB,
-            lti_advantage_deep_linking_enabled=dl_enabled,
-            lti_advantage_deep_linking_launch_url=deep_link_url,
-            lti_1p3_redirect_uris=[redirect_uri],
-        )
-        if dl_enabled:
-            self.xblock.lti_advantage_deep_linking_launch_url = deep_link_url
+        self.configuration.lti_advantage_deep_linking_enabled = dl_enabled
+        self.configuration.lti_advantage_deep_linking_launch_url = deep_link_url
+        self.configuration.lti_1p3_redirect_uris = [redirect_uri]
+        self.configuration.save()
         self.launch_data.message_type = message_type
 
         params = {
-            "client_id": self.config.lti_1p3_client_id,
+            "client_id": self.configuration.lti_1p3_client_id,
             "redirect_uri": redirect_uri,
             "state": "state_test_123",
             "nonce": "nonce",
@@ -726,12 +919,10 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         Test that the callback endpoint errors out if students try to do a deep link launch.
         """
         self._setup_deep_linking(user_role='student')
-        # Enable deep linking
-        self.xblock.lti_advantage_deep_linking_enabled = True
         self.launch_data.message_type = "LtiDeepLinkingRequest"
 
         params = {
-            "client_id": self.config.lti_1p3_client_id,
+            "client_id": self.configuration.lti_1p3_client_id,
             "redirect_uri": "http://tool.example/launch",
             "state": "state_test_123",
             "nonce": "nonce",
@@ -767,7 +958,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         launch_data_key = cache_lti_1p3_launch_data(self.launch_data)
 
         params = {
-            "client_id": self.config.lti_1p3_client_id,
+            "client_id": self.configuration.lti_1p3_client_id,
             "redirect_uri": "http://tool.example/launch",
             "state": "state_test_123",
             "nonce": "nonce",
@@ -785,13 +976,8 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
     @patch('lti_consumer.api.get_deep_linking_data')
     def test_callback_endpoint_dl_content_launch_database_config(self, dl_value, mock_lti_dl):
         self._setup_deep_linking(user_role="staff")
-        self.xblock.config_type = 'database'
         mock_lti_dl.return_value = dl_value
 
-        LtiConfiguration.objects.filter(id=self.config.id).update(
-            lti_1p3_launch_url='http://tool.example/launch',
-            lti_1p3_oidc_url='http://tool.example/oidc',
-        )
         dl_item = LtiDlContentItem.objects.create(
             lti_configuration=self.config,
             content_type="link",
@@ -803,7 +989,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         launch_data_key = cache_lti_1p3_launch_data(self.launch_data)
 
         params = {
-            "client_id": self.config.lti_1p3_client_id,
+            "client_id": self.configuration.lti_1p3_client_id,
             "redirect_uri": "http://tool.example/launch",
             "state": "state_test_123",
             "nonce": "nonce",
@@ -840,7 +1026,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         TieredCache.set_all_tiers(session_data_key, "session_data")
 
         params = {
-            "client_id": self.config.lti_1p3_client_id,
+            "client_id": self.configuration.lti_1p3_client_id,
             "redirect_uri": "http://tool.example/launch",
             "state": "state_test_123",
             "nonce": "nonce",
@@ -868,7 +1054,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         self.launch_data.proctoring_launch_data = proctoring_launch_data
 
         params = {
-            "client_id": self.config.lti_1p3_client_id,
+            "client_id": self.configuration.lti_1p3_client_id,
             "redirect_uri": "http://tool.example/launch",
             "state": "state_test_123",
             "nonce": "nonce",
@@ -887,7 +1073,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         """
         self.launch_data.custom_parameters = ['test=test']
         params = {
-            'client_id': self.config.lti_1p3_client_id,
+            'client_id': self.configuration.lti_1p3_client_id,
             'redirect_uri': 'http://tool.example/launch',
             'state': 'state_test_123',
             'nonce': 'nonce',
@@ -907,7 +1093,7 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         """
         self.launch_data.custom_parameters = {}
         params = {
-            'client_id': self.config.lti_1p3_client_id,
+            'client_id': self.configuration.lti_1p3_client_id,
             'redirect_uri': 'http://tool.example/launch',
             'state': 'state_test_123',
             'nonce': 'nonce',
@@ -931,13 +1117,24 @@ class TestLti1p3AccessTokenEndpoint(TestBaseWithPatch):
         super().setUp()
 
         location = 'block-v1:course+test+2020+type@problem+block@test'
-        self.configuration = make_reusable_configuration(lti_1p3_client_id='test-client-id')
+        self.location = location
+        self.configuration = make_reusable_configuration(
+            lti_1p3_client_id='test-client-id',
+            lti_1p3_launch_url='http://tool.example/launch',
+        )
         self.config = LtiConfiguration(
             version=LtiConfiguration.LTI_1P3,
             location=location,
             reusable_configuration=self.configuration,
         )
         self.config.save()
+        self.published_block = make_published_block(
+            location,
+            reusable_configuration_id=str(self.configuration.passport_id),
+        )
+        published_patcher = serve_published({location: self.published_block})
+        self.addCleanup(published_patcher.stop)
+        published_patcher.start()
         self.url = reverse(
             'lti_consumer:lti_consumer.access_token',
             args=[str(self.configuration.passport_id)],
@@ -1077,6 +1274,22 @@ class TestLti1p3AccessTokenEndpoint(TestBaseWithPatch):
         self.configuration.version = ReusableLtiConfiguration.LTI_1P3
         self.configuration.save()
 
+    def test_a_placement_without_a_launch_url_is_still_denied_a_token(self):
+        """
+        A placement-addressed token keeps its launch requirements; only the keyset read
+        dropped them. The direct registration route is unchanged too.
+        """
+        ReusableLtiConfiguration.objects.filter(pk=self.configuration.pk).update(lti_1p3_launch_url='')
+
+        body = urllib.parse.urlencode(self.get_body(create_jwt(self.key, {})))
+        response = self.client.post(
+            reverse('lti_consumer:lti_consumer.access_token_via_location', args=[str(self.location)]),
+            data=body,
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 404)
+
     def test_a_configuration_without_a_placement_serves_a_token(self):
         """
         A UUID token request needs no placement: binding is only needed to launch.
@@ -1146,26 +1359,41 @@ class TestLti1p3AccessTokenEndpoint(TestBaseWithPatch):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.json(), {'error': 'inactive_configuration'})
 
+    @patch('lti_consumer.models.get_external_config_from_filter')
     @patch('lti_consumer.plugin.views.LtiConfiguration.get_lti_consumer')
-    def test_external_configuration_keeps_its_location_token_route(self, get_lti_consumer):
+    def test_external_configuration_keeps_its_location_token_route(self, get_lti_consumer, filter_mock):
         """
         An external configuration keeps supplying identity on the location route.
+
+        The route serves the provider the published content authors and the version it
+        authors, not the row's stale stored copies of either.
         """
         get_lti_consumer.return_value.access_token.return_value = {'access_token': 'external-token'}
+        filter_mock.return_value = {'version': LtiConfiguration.LTI_1P3}
         placement = LtiConfiguration.objects.create(
-            version=LtiConfiguration.LTI_1P3,
+            version=LtiConfiguration.LTI_1P1,
             config_store=LtiConfiguration.CONFIG_EXTERNAL,
-            external_id='test:external',
+            external_id='stale:provider',
             location='block-v1:course+test+2020+type@problem+block@external-token',
+        )
+        external_block = make_published_block(
+            placement.location,
+            config_type='external',
+            external_config='authored:provider',
+            lti_version=LtiConfiguration.LTI_1P3,
         )
 
         url = reverse(
             'lti_consumer:lti_consumer.access_token_via_location',
             args=[str(placement.location)],
         )
-        response = self.client.post(url)
+        with serve_published({placement.location: external_block}):
+            response = self.client.post(url)
 
-        get_lti_consumer.assert_called_once_with()
+        resolved = get_lti_consumer.call_args.args[0]
+        self.assertTrue(resolved.external)
+        self.assertEqual(resolved.external_config_id, 'authored:provider')
+        filter_mock.assert_called_once_with({}, 'authored:provider')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {'access_token': 'external-token'})
 
@@ -1198,6 +1426,7 @@ class TestLti1p3AccessTokenEndpoint(TestBaseWithPatch):
         The location token route denies an unbound placement and attaches nothing.
         """
         before = ReusableLtiConfiguration.objects.count()
+        self.published_block.reusable_configuration_id = ''
         self.config.reusable_configuration = None
         self.config.save()
 

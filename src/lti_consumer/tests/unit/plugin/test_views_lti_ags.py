@@ -13,6 +13,7 @@ from rest_framework.test import APITransactionTestCase
 
 from lti_consumer.lti_xblock import LtiConsumerXBlock
 from lti_consumer.models import LtiAgsLineItem, LtiAgsScore, LtiConfiguration
+from lti_consumer.resolver import resolve
 from lti_consumer.tests.test_utils import TestBaseWithPatch, make_reusable_configuration, make_xblock
 
 
@@ -28,29 +29,37 @@ class LtiAgsLineItemViewSetTestCase(APITransactionTestCase, TestBaseWithPatch):
         self.public_key = rsa_key.publickey().export_key()
 
         self.xblock_attributes = {
-            'lti_version': 'lti_1p3',
-            'lti_1p3_launch_url': 'http://tool.example/launch',
-            'lti_1p3_oidc_url': 'http://tool.example/oidc',
-            # Intentionally using the same key for tool key to
-            # allow using signing methods and make testing easier.
-            'lti_1p3_tool_public_key': self.public_key,
-            'lti_advantage_ags_mode': 'programmatic',
-            # xblock due date related attributes
+            # xblock due date related attributes (deadlines are not allowlisted settings)
             'due': timezone.now(),
             'graceperiod': timedelta(days=2),
-            'accept_grades_past_due': False,
         }
         self.xblock = make_xblock('lti_consumer', LtiConsumerXBlock, self.xblock_attributes)
 
-        # Create configuration; the tool key completes the runtime identity.
+        # Intentionally using the same key for tool key to allow using signing
+        # methods and make testing easier.
         self.configuration = make_reusable_configuration(
+            lti_1p3_launch_url='http://tool.example/launch',
+            lti_1p3_oidc_url='http://tool.example/oidc',
             lti_1p3_tool_public_key=self.public_key.decode(),
+            lti_advantage_ags_mode='programmatic',
+            enable_grading=True,
+            grade_weight=1.0,
+            accept_grades_after_due_date=False,
         )
+        self.xblock.reusable_configuration_id = str(self.configuration.passport_id)
+        self.resolved = resolve(self.xblock)
         self.lti_config = LtiConfiguration.objects.create(
             location=self.xblock.scope_ids.usage_id,
             version=LtiConfiguration.LTI_1P3,
             reusable_configuration=self.configuration,
         )
+
+        published_patcher = patch(
+            'lti_consumer.resolver.compat.load_published_xblock',
+            return_value=self.xblock,
+        )
+        self.addCleanup(published_patcher.stop)
+        published_patcher.start()
 
         # Patch internal method to avoid calls to modulestore
         patcher = patch(
@@ -74,7 +83,7 @@ class LtiAgsLineItemViewSetTestCase(APITransactionTestCase, TestBaseWithPatch):
         if not scopes:
             scopes = ''
 
-        consumer = self.lti_config.get_lti_consumer()
+        consumer = self.lti_config.get_lti_consumer(self.resolved)
         token = consumer.key_handler.encode_and_sign({
             "iss": "https://example.com",
             "scopes": scopes,
@@ -103,11 +112,15 @@ class LtiAgsViewSetTokenTests(LtiAgsLineItemViewSetTestCase):
 
     def test_inactive_configuration_still_authenticates_issued_tokens(self):
         """
-        Already-issued tokens keep authenticating; inactivity only stops new launches/tokens.
+        A token issued while the registration was active keeps authenticating.
+
+        Deactivation stops new launches and new token issuance; it must not invalidate a
+        bearer token the tool already holds.
         """
-        self.lti_config.reusable_configuration.is_active = False
-        self.lti_config.reusable_configuration.save()
+        # Issue the token while the registration is still active, then deactivate it.
         self._set_lti_token('https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly')
+        self.configuration.is_active = False
+        self.configuration.save()
 
         response = self.client.get(self.lineitem_endpoint)
 
@@ -309,11 +322,14 @@ class LtiAgsViewSetLineItemTests(LtiAgsLineItemViewSetTestCase):
 
     def test_create_lineitem_ags_disabled(self):
         """
-        Test that LineItem creation returns 403 when AGS is disabled on the
-        block, even with a correctly scoped token.
+        Test that reading and creating LineItems return 403 when AGS is disabled on the
+        registration, even with a correctly scoped token, and that no row is written.
         """
-        self.xblock.lti_advantage_ags_mode = 'disabled'
+        self.configuration.lti_advantage_ags_mode = 'disabled'
+        self.configuration.save()
         self._set_lti_token('https://purl.imsglobal.org/spec/lti-ags/scope/lineitem')
+
+        list_response = self.client.get(self.lineitem_endpoint)
 
         response = self.client.post(
             self.lineitem_endpoint,
@@ -327,6 +343,7 @@ class LtiAgsViewSetLineItemTests(LtiAgsLineItemViewSetTestCase):
             content_type="application/vnd.ims.lis.v2.lineitem+json",
         )
 
+        self.assertEqual(list_response.status_code, 403)
         self.assertEqual(response.status_code, 403)
         self.assertEqual(LtiAgsLineItem.objects.all().count(), 0)
 
@@ -437,9 +454,10 @@ class LtiAgsViewSetScoresTests(LtiAgsLineItemViewSetTestCase):
     def test_create_score_ags_disabled(self):
         """
         Test that Score creation returns 403 and publishes no grade when AGS
-        is disabled on the block, even with a correctly scoped token.
+        is disabled on the registration, even with a correctly scoped token.
         """
-        self.xblock.lti_advantage_ags_mode = 'disabled'
+        self.configuration.lti_advantage_ags_mode = 'disabled'
+        self.configuration.save()
         self._set_lti_token('https://purl.imsglobal.org/spec/lti-ags/scope/score')
 
         with patch.object(self.xblock, 'set_user_module_score') as set_score_mock:
@@ -532,8 +550,6 @@ class LtiAgsViewSetScoresTests(LtiAgsLineItemViewSetTestCase):
         """
         Check that the grade is not submmitted to LMS if the status is a pending one.
         """
-        # Set xblock attribute and make score request
-        self.xblock.has_score = True
         self._post_lti_score({
             "gradingProgress": grading_progress,
         })
@@ -550,8 +566,6 @@ class LtiAgsViewSetScoresTests(LtiAgsLineItemViewSetTestCase):
         self._compat_mock.get_user_from_external_user_id.return_value = 'user_mock'
         self.xblock.set_user_module_score = Mock()
 
-        # Set xblock attribute and make score request
-        self.xblock.has_score = True
         self._post_lti_score({
             "gradingProgress": "FullyGraded",
         })
@@ -573,8 +587,6 @@ class LtiAgsViewSetScoresTests(LtiAgsLineItemViewSetTestCase):
         self._compat_mock.get_user_from_external_user_id.return_value = 'user_mock'
         self.xblock.set_user_module_score = Mock()
 
-        # Set xblock attribute and make score request
-        self.xblock.has_score = True
         self._post_lti_score({
             "scoreGiven": 0,
             "gradingProgress": "FullyGraded",
@@ -594,9 +606,6 @@ class LtiAgsViewSetScoresTests(LtiAgsLineItemViewSetTestCase):
         self._compat_mock.load_block_as_user.return_value = self.xblock
         self._compat_mock.get_user_from_external_user_id.return_value = 'user_mock'
         self.xblock.set_user_module_score = Mock()
-
-        # Set block as graded
-        self.xblock.has_score = True
 
         # Post and retrieve score object
         self._post_lti_score({
@@ -618,8 +627,6 @@ class LtiAgsViewSetScoresTests(LtiAgsLineItemViewSetTestCase):
         class LmsException(Exception):
             pass
 
-        # Set block as graded
-        self.xblock.has_score = True
         self.xblock.runtime.publish.side_effect = LmsException
 
         # Return block bypassing LMS API
@@ -647,16 +654,15 @@ class LtiAgsViewSetScoresTests(LtiAgsLineItemViewSetTestCase):
     @patch('lti_consumer.lti_xblock.timezone')
     def test_xblock_grade_publish_accept_passed_due_date(self, timezone_patcher):
         """
-        Test grade publish after due date when accept_grades_past_due is True. Grade should publish.
+        Test grade publish after due date when the registration accepts late grades.
         """
         # Return block bypassing LMS API
         self._compat_mock.load_block_as_user.return_value = self.xblock
         self._compat_mock.get_user_from_external_user_id.return_value = 'user_mock'
         self.xblock.set_user_module_score = Mock()
 
-        # Change block attribute
-        self.xblock.has_score = True
-        self.xblock.accept_grades_past_due = True
+        self.configuration.accept_grades_after_due_date = True
+        self.configuration.save()
 
         # Try sending grade after due date
         timezone_patcher.now.return_value = timezone.now() + timedelta(days=30)
@@ -666,6 +672,28 @@ class LtiAgsViewSetScoresTests(LtiAgsLineItemViewSetTestCase):
         self.xblock.set_user_module_score.assert_called_once()
         call_args = self.xblock.set_user_module_score.call_args.args
         self.assertEqual(call_args, ('user_mock', 0.83, 1, 'This is exceptional work.'))
+
+    def test_grade_publish_follows_resolved_grading_not_raw_block_fields(self):
+        """
+        A reusable placement publishes with its registration's grading settings.
+
+        The raw block fields conflict on purpose: the registration says graded with a
+        weight of 2, while the block still carries an ungraded, weight-7 legacy value.
+        Publication follows the resolved settings.
+        """
+        self._compat_mock.load_block_as_user.return_value = self.xblock
+        self._compat_mock.get_user_from_external_user_id.return_value = 'user_mock'
+        self.xblock.set_user_module_score = Mock()
+        self.xblock.has_score = False
+        self.xblock.weight = 7
+        self.configuration.grade_weight = 2.0
+        self.configuration.save()
+
+        self._post_lti_score({"gradingProgress": "FullyGraded"})
+
+        self.xblock.set_user_module_score.assert_called_once()
+        call_args = self.xblock.set_user_module_score.call_args.args
+        self.assertEqual(call_args, ('user_mock', 0.83, 2, 'This is exceptional work.'))
 
     def test_create_multiple_scores_with_multiple_users(self):
         """

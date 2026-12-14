@@ -9,8 +9,10 @@ from django.dispatch import Signal, receiver
 from openedx_events.content_authoring.data import DuplicatedXBlockData, LibraryBlockData, XBlockData
 from openedx_events.content_authoring.signals import LIBRARY_BLOCK_DELETED, XBLOCK_DELETED, XBLOCK_DUPLICATED
 
+from lti_consumer.exceptions import PlacementResolutionError
 from lti_consumer.models import LtiAgsScore, LtiConfiguration
 from lti_consumer.plugin import compat
+from lti_consumer.resolver import resolve_published
 from lti_consumer.utils import model_to_dict
 
 log = logging.getLogger(__name__)
@@ -66,47 +68,68 @@ def publish_grade_on_score_update(sender, instance, **kwargs):  # pylint: disabl
         return
 
     try:
-        # Load block using LMS APIs and check if the block is graded and still accept grades.
-        block = compat.load_block_as_user(line_item.resource_link_id)
-        if not block.has_score:
+        resolved = resolve_published(line_item.resource_link_id, require_active=False)
+    except (PlacementResolutionError, ImportError) as exc:
+        log.info(
+            "LTI AGS grade publish skipped: score=%r resource_link_id=%s: %s.",
+            instance,
+            line_item.resource_link_id,
+            exc,
+        )
+        return
+
+    try:
+        user_bound_block = compat.load_block_as_user(line_item.resource_link_id)
+        if resolved.external:
+            has_score = user_bound_block.has_score
+            accept_grades_past_due = user_bound_block.accept_grades_past_due
+            max_score = user_bound_block.max_score()
+        else:
+            has_score = resolved.settings['has_score']
+            accept_grades_past_due = resolved.settings['accept_grades_past_due']
+            max_score = resolved.settings['weight']
+
+        if not has_score:
             log.info(
                 "LTI AGS grade publish skipped: score=%r resource_link_id=%s has_score=%s.",
                 instance,
                 line_item.resource_link_id,
-                block.has_score,
+                has_score,
             )
-        else:
-            # Only evaluated when the block is graded, and reused by the log below.
-            is_past_due = block.is_past_due()
-            if not is_past_due or block.accept_grades_past_due:
-                # Map external ID to platform user
-                user = compat.get_user_from_external_user_id(instance.user_id)
+            return
 
-                # The LTI AGS spec allow tools to send grades higher than score maximum, so
-                # we have to cap the score sent to the gradebook to the maximum allowed value.
-                # Also, this is an normalized score ranging from 0 to 1.
-                score = min(instance.score_given, instance.score_maximum) / instance.score_maximum
+        # Only evaluated when the block is graded, and reused by the log below.
+        is_past_due = user_bound_block.is_past_due()
+        if is_past_due and not accept_grades_past_due:
+            log.info(
+                "LTI AGS grade publish skipped: score=%r resource_link_id=%s has_score=%s "
+                "is_past_due=%s accept_grades_past_due=%s.",
+                instance,
+                line_item.resource_link_id,
+                has_score,
+                is_past_due,
+                accept_grades_past_due,
+            )
+            return
 
-                # Set module score using XBlock custom method to do so.
-                # This saves the score on both the XBlock's K/V store as well as in
-                # the LMS database.
-                log.info(
-                    "Publishing LTI grade from block %s to LMS. User: %s (score: %s)",
-                    block.scope_ids.usage_id,
-                    user,
-                    score,
-                )
-                block.set_user_module_score(user, score, block.max_score(), instance.comment)
-            else:
-                log.info(
-                    "LTI AGS grade publish skipped: score=%r resource_link_id=%s has_score=%s "
-                    "is_past_due=%s accept_grades_past_due=%s.",
-                    instance,
-                    line_item.resource_link_id,
-                    block.has_score,
-                    is_past_due,
-                    block.accept_grades_past_due,
-                )
+        # Map external ID to platform user
+        user = compat.get_user_from_external_user_id(instance.user_id)
+
+        # The LTI AGS spec allow tools to send grades higher than score maximum, so
+        # we have to cap the score sent to the gradebook to the maximum allowed value.
+        # Also, this is an normalized score ranging from 0 to 1.
+        score = min(instance.score_given, instance.score_maximum) / instance.score_maximum
+
+        # Set module score using XBlock custom method to do so.
+        # This saves the score on both the XBlock's K/V store as well as in
+        # the LMS database.
+        log.info(
+            "Publishing LTI grade from block %s to LMS. User: %s (score: %s)",
+            user_bound_block.scope_ids.usage_id,
+            user,
+            score,
+        )
+        user_bound_block.set_user_module_score(user, score, max_score, instance.comment)
 
     # This is a catch all exception to catch and log any issues related to loading the block
     # from the modulestore and other LMS API calls

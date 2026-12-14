@@ -9,11 +9,41 @@ from Cryptodome.PublicKey import RSA
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APITransactionTestCase
 
+from opaque_keys.edx.keys import UsageKey
+
 from lti_consumer.data import Lti1p3LaunchData
+from lti_consumer.exceptions import MissingServiceRow
 from lti_consumer.lti_xblock import LtiConsumerXBlock
-from lti_consumer.models import LtiConfiguration, LtiDlContentItem
+from lti_consumer.models import LtiAgsLineItem, LtiConfiguration, LtiDlContentItem
+from lti_consumer.resolver import resolve
 from lti_consumer.tests.test_utils import TestBaseWithPatch, make_reusable_configuration, make_xblock
 from lti_consumer.utils import cache_lti_1p3_launch_data
+
+
+def make_published_block(usage_id, **attributes):
+    """Build the published branch of a placement at the placement's own location.
+
+    Runtime reads resolve the published content, not the placement row, so the Deep
+    Linking fixtures author the selection as real XBlock field values at that key. Only
+    the modulestore branch boundary is stubbed here.
+    """
+    block = make_xblock('lti_consumer', LtiConsumerXBlock, attributes)
+    usage_key = UsageKey.from_string(str(usage_id))
+    block.scope_ids = block.scope_ids._replace(usage_id=usage_key, def_id=usage_key)
+    return block
+
+
+def serve_published(blocks):
+    """Patch the resolver's published-branch loader to serve the given blocks by key.
+
+    A key with no published block returns None, exactly as the platform adapter does, so
+    the resolver's MissingPublishedBlock denial stays reachable instead of mocked away.
+    """
+    published = {str(key): block for key, block in blocks.items()}
+    return patch(
+        'lti_consumer.resolver.compat.load_published_xblock',
+        side_effect=lambda usage_key: published.get(str(usage_key)),
+    )
 
 
 class LtiDeepLinkingTestCase(TestBaseWithPatch, APITransactionTestCase):
@@ -23,39 +53,33 @@ class LtiDeepLinkingTestCase(TestBaseWithPatch, APITransactionTestCase):
     def setUp(self):
         super().setUp()
 
-        # We define the XBlock first in order to create an LtiConfiguration instance, which is used to generate
-        # LTI 1.3 keys. Later, we set the necessary XBlock attributes.
         self.xblock = make_xblock('lti_consumer', LtiConsumerXBlock, {})
 
-        # Create configuration and bind it; runtime readers only use stored material.
-        self.configuration = make_reusable_configuration()
+        self.configuration = make_reusable_configuration(
+            lti_1p3_launch_url='http://tool.example/launch',
+            lti_1p3_oidc_url='http://tool.example/oidc',
+            lti_advantage_deep_linking_enabled=True,
+            lti_advantage_deep_linking_launch_url='http://tool.example/deep_link_launch',
+        )
         self.lti_config = LtiConfiguration.objects.create(
             location=self.xblock.scope_ids.usage_id,
             version=LtiConfiguration.LTI_1P3,
             reusable_configuration=self.configuration,
         )
 
-        # Create custom LTI Block. The tool key is seeded before any identity read.
+        # Use the same key for the tool and the platform to keep signing simple.
         rsa_key = RSA.import_key(self.configuration.lti_1p3_internal_private_key)
         self.public_key = rsa_key.publickey().export_key()
         self.configuration.lti_1p3_tool_public_key = self.public_key.decode()
         self.configuration.save()
 
-        self.xblock_attributes = {
-            'lti_version': 'lti_1p3',
-            'lti_1p3_launch_url': 'http://tool.example/launch',
-            'lti_1p3_oidc_url': 'http://tool.example/oidc',
-            # Intentionally using the same key for tool key to
-            # allow using signing methods and make testing easier.
-            'lti_1p3_tool_public_key': self.public_key,
-
-            # xblock due date related attributes
-            'lti_advantage_deep_linking_enabled': True,
-            'lti_advantage_deep_linking_launch_url': 'http://tool.example/deep_link_launch',
-        }
-
-        for key, value in self.xblock_attributes.items():
-            setattr(self.xblock, key, value)
+        self.published_block = make_published_block(
+            self.lti_config.location,
+            reusable_configuration_id=str(self.configuration.passport_id),
+        )
+        published_patcher = serve_published({self.lti_config.location: self.published_block})
+        self.addCleanup(published_patcher.stop)
+        published_patcher.start()
 
         # Patch internal methods to avoid calls to modulestore
         enough_mock = patch(
@@ -111,7 +135,7 @@ class LtiDeepLinkingResponseEndpointTestCase(LtiDeepLinkingTestCase):
         """
         if not content_items:
             content_items = []
-        consumer = self.lti_config.get_lti_consumer()
+        consumer = self.lti_config.get_lti_consumer(resolve(self.published_block))
 
         # Notice that we're using the same key for both the key and platform
         # to make use of the built-in encoding function in the
@@ -179,6 +203,19 @@ class LtiDeepLinkingResponseEndpointTestCase(LtiDeepLinkingTestCase):
                 'JWT': self._build_deep_linking_response()
             },
         )
+        self.assertEqual(response.status_code, 403)
+
+    def test_lti_deep_linking_without_a_published_block_is_denied(self):
+        """
+        A response callback with no published placement is a typed denial, never a
+        library or draft fallback.
+        """
+        with serve_published({}):
+            response = self.client.post(
+                self.url,
+                {'JWT': self._build_deep_linking_response()},
+            )
+
         self.assertEqual(response.status_code, 403)
 
     def test_lti_content_type_clears_old_entries(self):
@@ -471,12 +508,128 @@ class LtiDeepLinkingContentEndpointTestCase(LtiDeepLinkingTestCase):
             content_type=LtiDlContentItem.IMAGE,
             attributes={}
         )
-        self.lti_config.reusable_configuration.is_active = False
-        self.lti_config.reusable_configuration.save()
+        self.configuration.is_active = False
+        self.configuration.save()
 
         resp = self.client.get(self.url)
 
         self.assertEqual(resp.status_code, 403)
+
+    @patch('lti_consumer.plugin.views.has_block_access', return_value=True)
+    def test_no_published_block_is_denied_before_any_block_read(self, has_block_access_patcher):  # pylint: disable=unused-argument
+        """
+        A placement with no published block is denied before a block is loaded, so no
+        library or draft branch is read in its place.
+        """
+        with serve_published({}):
+            resp = self.client.get(self.url)
+
+        self.assertEqual(resp.status_code, 403)
+        self._load_block_as_user_patch.assert_not_called()
+        self._load_block_patch.assert_not_called()
+
+    @patch('lti_consumer.plugin.views.has_block_access', return_value=True)
+    def test_cached_launch_data_for_another_placement_is_denied(self, _has_block_access_patcher):
+        """
+        Cached launch data that names another placement is denied before any link,
+        consumer or AGS work, instead of pairing this placement's settings with that row.
+        """
+        LtiDlContentItem.objects.create(
+            lti_configuration=self.lti_config,
+            content_type=LtiDlContentItem.LTI_RESOURCE_LINK,
+            attributes={},
+        )
+        other_block = make_xblock('lti_consumer', LtiConsumerXBlock, {})
+        other_placement = LtiConfiguration.objects.create(
+            location=other_block.scope_ids.usage_id,
+            version=LtiConfiguration.LTI_1P3,
+            reusable_configuration=self.configuration,
+        )
+        launch_data_key = cache_lti_1p3_launch_data(Lti1p3LaunchData(
+            user_id="1",
+            user_role="student",
+            config_id=other_placement.config_id,
+            resource_link_id="resource_link_id",
+        ))
+        url = '/lti_consumer/v1/lti/{}/lti-dl/content?launch_data_key={}'.format(
+            self.lti_config.id, launch_data_key
+        )
+
+        with patch('lti_consumer.plugin.views.resolve') as resolve_mock, \
+                patch.object(LtiConfiguration, 'get_lti_consumer') as get_consumer_mock:
+            resp = self.client.get(url)
+
+        self.assertEqual(resp.status_code, 403)
+        resolve_mock.assert_not_called()
+        get_consumer_mock.assert_not_called()
+        self.assertFalse(LtiAgsLineItem.objects.exists())
+
+    @patch('lti_consumer.plugin.views.has_block_access', return_value=False)
+    @patch('lti_consumer.plugin.views.resolve')
+    def test_binding_mismatch_denial_waits_for_authorization(
+        self, resolve_mock, _has_block_access_patcher,
+    ):
+        """
+        A caller without access gets the access denial, never the binding-specific one.
+        """
+        other_block = make_xblock('lti_consumer', LtiConsumerXBlock, {})
+        other_placement = LtiConfiguration.objects.create(
+            location=other_block.scope_ids.usage_id,
+            version=LtiConfiguration.LTI_1P3,
+            reusable_configuration=self.configuration,
+        )
+        launch_data_key = cache_lti_1p3_launch_data(Lti1p3LaunchData(
+            user_id="1",
+            user_role="student",
+            config_id=other_placement.config_id,
+            resource_link_id="resource_link_id",
+        ))
+        url = '/lti_consumer/v1/lti/{}/lti-dl/content?launch_data_key={}'.format(
+            self.lti_config.id, launch_data_key
+        )
+
+        resp = self.client.get(url)
+
+        self.assertEqual(resp.status_code, 403)
+        resolve_mock.assert_not_called()
+        self.assertNotContains(resp, 'does not belong to this placement', status_code=403)
+
+    @patch('lti_consumer.plugin.views.has_block_access', return_value=True)
+    def test_cached_launch_data_without_config_id_is_denied(self, _has_block_access_patcher):
+        """
+        Cached launch data that names no placement cannot be paired with this one.
+        """
+        launch_data_key = cache_lti_1p3_launch_data(Lti1p3LaunchData(
+            user_id="1",
+            user_role="student",
+            config_id=None,
+            resource_link_id="resource_link_id",
+        ))
+        url = '/lti_consumer/v1/lti/{}/lti-dl/content?launch_data_key={}'.format(
+            self.lti_config.id, launch_data_key
+        )
+
+        resp = self.client.get(url)
+
+        self.assertEqual(resp.status_code, 403)
+
+    @patch('lti_consumer.plugin.views.has_block_access', return_value=False)
+    @patch('lti_consumer.plugin.views.resolve')
+    def test_an_unusable_registration_reason_waits_for_authorization(
+        self, resolve_mock, has_block_access_patcher,  # pylint: disable=unused-argument
+    ):
+        """
+        An unauthorized caller is told only that no published placement exists, never why
+        the registration that is present cannot launch.
+        """
+        self.configuration.is_active = False
+        self.configuration.save()
+
+        resp = self.client.get(self.url)
+
+        self.assertEqual(resp.status_code, 403)
+        resolve_mock.assert_not_called()
+        self.assertNotContains(resp, 'reusable configuration', status_code=403)
 
     @patch('lti_consumer.plugin.views.has_block_access', return_value=True)
     def test_no_dl_contents(self, has_block_access_patcher):  # pylint: disable=unused-argument
@@ -501,6 +654,26 @@ class LtiDeepLinkingContentEndpointTestCase(LtiDeepLinkingTestCase):
         self.assertEqual(resp.status_code, 200)
         expected_title = '{} | Deep Linking Contents'.format(self.xblock.display_name)
         self.assertContains(resp, expected_title)
+
+    @patch('lti_consumer.plugin.views.has_block_access', return_value=True)
+    def test_a_missing_service_row_during_render_is_denied(self, has_block_access):  # pylint: disable=unused-argument
+        """
+        A placement row that cannot be read while rendering a content link is a typed
+        denial, not a server error.
+        """
+        LtiDlContentItem.objects.create(
+            lti_configuration=self.lti_config,
+            content_type=LtiDlContentItem.LTI_RESOURCE_LINK,
+            attributes={},
+        )
+
+        with patch(
+            'lti_consumer.api.get_placement_configuration_by_config_id',
+            side_effect=MissingServiceRow(),
+        ):
+            resp = self.client.get(self.url)
+
+        self.assertEqual(resp.status_code, 403)
 
     @ddt.data(
         {'url': 'https://example.com'},
@@ -670,7 +843,8 @@ class LtiDeepLinkingContentEndpointTestCase(LtiDeepLinkingTestCase):
     @patch('lti_consumer.plugin.views.has_block_access', return_value=True)
     def test_dl_content_multiple_lti_resource_links(self, has_block_access):  # pylint: disable=unused-argument
         """
-        Test if multiple `ltiResourceLink` content types are successfully rendered.
+        Test if multiple `ltiResourceLink` content types are successfully rendered, from
+        one published resolution of the placement.
         """
         content_items = []
         for _ in range(3):
@@ -682,12 +856,18 @@ class LtiDeepLinkingContentEndpointTestCase(LtiDeepLinkingTestCase):
                 )
             )
 
-        resp = self.client.get(self.url)
+        with patch('lti_consumer.plugin.views.resolve', wraps=resolve) as resolve_mock, \
+                patch('lti_consumer.api.resolve_published_placement') as published_placement_mock:
+            resp = self.client.get(self.url)
+
         self.assertEqual(resp.status_code, 200)
+        resolve_mock.assert_called_once_with(self.published_block)
+        published_placement_mock.assert_not_called()
 
         # Check that there's three LTI Resource links presented with the correct launch_data_key query parameter and the
         # correct deep_linking_content_item_id parameter in the launch_data.
         lti_message_hints = re.findall('lti_message_hint=(\\w*)', str(resp.content))
+        self.assertEqual(len(lti_message_hints), 3)
 
         for lti_message_hint in lti_message_hints:
             self.assertContains(
