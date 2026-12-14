@@ -37,13 +37,8 @@ class CreationContext:
 
 
 def covers_course(configuration, course_key):
-    """Return whether a configuration's Creation Context covers a destination course.
-
-    One rule, shared by the resolver, import, Studio paste preflight and the picker: site
-    covers every course, a course context covers that course, an organization context
-    covers its organization's courses. A CCX is also covered by the course it runs under.
-    No actor check, no platform read, no raise: an unassigned, unknown or malformed
-    context, or a destination that is not a course, covers nothing.
+    """One rule for resolver, import, paste preflight and picker, so it takes no actor and reads no
+    platform fact.
     """
     if course_key is None or getattr(configuration, 'context_type', None) is None:
         return False
@@ -67,7 +62,7 @@ def covers_course(configuration, course_key):
 
 
 def _canonical_course_key(value, field='context.key'):
-    """Return a canonical CourseLocator for a course key, or raise an addressed error."""
+    """Branch and version are dropped so two spellings of the same course compare equal."""
     try:
         course_key = value if isinstance(value, CourseKey) else CourseKey.from_string(value)
     except (InvalidKeyError, TypeError, ValueError):
