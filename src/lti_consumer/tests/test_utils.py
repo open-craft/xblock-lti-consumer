@@ -21,7 +21,7 @@ FAKE_USER_ID = 'fake_user_id'
 
 
 def fake_modulestore_enum():
-    """Install a fake xmodule.modulestore boundary, as the platform is not a dependency here."""
+    """The platform is not a dependency here, so the modulestore boundary has to be faked."""
     xmodule = types.ModuleType('xmodule')
     xmodule.__path__ = []
     modulestore_module = types.ModuleType('xmodule.modulestore')
@@ -35,7 +35,7 @@ def fake_modulestore_enum():
 
 @contextmanager
 def fake_modulestore_branch(branch_setting):
-    """Install a fake modulestore reporting ``branch_setting`` for the current request."""
+    """Only the branch setting varies per test, so the enum and the store are installed together."""
     store = Mock()
     store.get_branch_setting.return_value = branch_setting
     django_module = types.ModuleType('xmodule.modulestore.django')

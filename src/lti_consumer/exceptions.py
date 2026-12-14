@@ -12,10 +12,8 @@ class LtiError(Exception):
 
 
 class ReusableConfigurationUnavailable(LtiError):
-    """A placement has no usable reusable configuration.
-
-    No bound registration, unassigned version, or incomplete identity: nothing can serve
-    a launch or a token. The retained passport table does not fill in.
+    """Legacy block fields and the retained passport table must not stand in for a missing
+    registration.
     """
 
 
@@ -27,10 +25,7 @@ class ExternalConfigurationNotFound(Exception):
 
 
 class ResolutionReason(str, Enum):
-    """Machine-readable reason a placement cannot be resolved.
-
-    Adapters translate it into wording. The value is public contract, not free text.
-    """
+    """Adapters turn these into wording, so the stored values are a public contract."""
 
     UNBOUND = 'unbound'
     MALFORMED = 'malformed'
@@ -44,12 +39,7 @@ class ResolutionReason(str, Enum):
 
 
 class PlacementResolutionError(LtiError):
-    """A placement cannot be resolved: a stable reason plus a non-sensitive message.
-
-    reason is a ResolutionReason member. message is diagnostic only and carries no
-    credential, key or stored value. usage_key names the placement asked about, or None
-    when the caller passed the block itself.
-    """
+    """Callers need a stable failure reason without exposing configuration values."""
 
     def __init__(self, reason, message, usage_key=None):
         self.reason = reason
@@ -58,7 +48,7 @@ class PlacementResolutionError(LtiError):
 
 
 class UnboundSelection(PlacementResolutionError):
-    """No reusable configuration is selected. The legacy fields do not fill in."""
+    """Nothing is selected, and legacy block fields are not a substitute."""
 
     def __init__(self, usage_key=None):
         super().__init__(
@@ -69,11 +59,7 @@ class UnboundSelection(PlacementResolutionError):
 
 
 class UnresolvedRegistration(PlacementResolutionError):
-    """The selected registration cannot serve this placement.
-
-    REASONS keeps the five cases apart: malformed, nonexistent, inactive, incomplete,
-    ineligible. None of them is reported as an unbound placement.
-    """
+    """A broken selection must not be reported as a missing one."""
 
     REASONS = frozenset({
         ResolutionReason.MALFORMED,
@@ -97,17 +83,14 @@ class UnresolvedRegistration(PlacementResolutionError):
 
 
 class UnsupportedVersion(PlacementResolutionError):
-    """The selected registration has no usable LTI version. No version is inferred."""
+    """No version is guessed from another source."""
 
     def __init__(self, message='The selected reusable configuration has no usable LTI version.', usage_key=None):
         super().__init__(ResolutionReason.UNSUPPORTED_VERSION, message, usage_key)
 
 
 class MissingPublishedBlock(PlacementResolutionError):
-    """A placement-addressed read found no published version of the block.
-
-    Callers get nothing back; the draft branch is not read instead.
-    """
+    """Draft settings may not be safe to expose to learners."""
 
     def __init__(self, usage_key):
         super().__init__(
@@ -118,11 +101,7 @@ class MissingPublishedBlock(PlacementResolutionError):
 
 
 class MissingServiceRow(PlacementResolutionError):
-    """A valid published binding lacks its placement service row (runtime switch, B1c).
-
-    Kept separate so a provisioning failure is not reported as unbound or as a
-    registration problem. The resolver itself never raises it.
-    """
+    """A missing service row does not mean the author selected the wrong registration."""
 
     def __init__(self, message='The published placement has no service row.', usage_key=None):
         super().__init__(ResolutionReason.MISSING_SERVICE_ROW, message, usage_key)
