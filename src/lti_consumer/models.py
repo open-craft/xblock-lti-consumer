@@ -21,6 +21,7 @@ from opaque_keys.edx.django.models import CourseKeyField, UsageKeyField
 from opaque_keys.edx.keys import CourseKey
 
 from lti_consumer.exceptions import ReusableConfigurationUnavailable
+from lti_consumer.fields import read_authored
 from lti_consumer.filters import get_external_config_from_filter
 
 # LTI 1.1
@@ -67,8 +68,7 @@ class RuntimeIdentity(NamedTuple):
 class ExternalRegistrationIdentity(NamedTuple):
     """Provider-supplied LTI 1.3 identity, mapped from an external configuration.
 
-    Mirrors the registration fields a consumer needs, so one builder constructs a
-    consumer from either a stored registration or an external provider.
+    Same fields as RuntimeIdentity, so one builder serves both sources.
     """
 
     client_id: str | None
@@ -82,8 +82,7 @@ class ExternalRegistrationIdentity(NamedTuple):
 def external_registration_identity(external_config):
     """Return the identity an external configuration supplies, without defaults.
 
-    Both external runtime paths map provider values here. A caller keeps its own
-    deployment ID policy, so this never invents one.
+    The caller keeps its own deployment ID policy.
     """
     return ExternalRegistrationIdentity(
         client_id=external_config.get('lti_1p3_client_id'),
@@ -93,6 +92,40 @@ def external_registration_identity(external_config):
         tool_public_key=external_config.get('lti_1p3_tool_public_key'),
         tool_keyset_url=external_config.get('lti_1p3_tool_keyset_url'),
     )
+
+
+def external_config_from_selection(external_config_id):
+    """Return the provider configuration the authored external selection names.
+
+    The selection is the block's own external reference, published with the content. The
+    placement row's stored copy is never read: nothing keeps it current. A blank selection is
+    a typed failure, never a read of every configuration.
+    """
+    if not external_config_id:
+        raise ReusableConfigurationUnavailable(
+            "This placement has no external configuration ID."
+        )
+    return get_external_config_from_filter({}, external_config_id)
+
+
+def authored_external_version(external_config_id, authored_fallback=None, context=None):
+    """Return the LTI version an external placement serves, without raising.
+
+    The provider's own version wins. A provider that omits it, or that cannot be read, leaves
+    the block's authored lti_version, which is the fallback the runtime used to keep on the
+    placement row. A blank selection reads no configuration at all.
+
+    context is the filter context. A runtime read passes none, matching the consumer build; an
+    authoring read passes the block's course key, which is the context Studio has always used.
+    """
+    if not external_config_id:
+        return authored_fallback
+    try:
+        external = get_external_config_from_filter(context or {}, external_config_id)
+    except Exception:  # pylint: disable=broad-except
+        log.exception("Failed to resolve the external version of %s", external_config_id)
+        return authored_fallback
+    return external.get('version') or authored_fallback
 
 
 class _Lti13Settings(NamedTuple):
@@ -108,12 +141,10 @@ class _Lti13Settings(NamedTuple):
 
 
 def build_lti_1p3_consumer(consumer_class, identity, settings=None):
-    """Return one LTI 1.3 consumer built from an identity and optional launch settings.
+    """Return one LTI 1.3 consumer from an identity and optional launch settings.
 
-    ``identity`` carries the fields a consumer needs: a ``RuntimeIdentity`` for a
-    placement's stored registration, or an ``ExternalRegistrationIdentity`` for an
-    external provider. ``settings`` may be omitted by a caller that only verifies a
-    token, in which case the consumer carries no launch URLs or redirect URIs.
+    identity is a RuntimeIdentity or an ExternalRegistrationIdentity. settings is omitted by a
+    caller that only verifies a token, so the consumer carries no URLs or redirect URIs.
     """
     return consumer_class(
         iss=get_lti_api_base(),
@@ -132,9 +163,8 @@ def build_lti_1p3_consumer(consumer_class, identity, settings=None):
 def _validated_public_jwk(private_key, private_key_id, stored_jwk):
     """Parse a stored public keyset and check that it carries the signing key.
 
-    A malformed keyset, an unparsable signing key or a key that does not belong to the
-    stored private key denies the request instead of raising a parser error or
-    publishing unusable material.
+    A malformed keyset, an unparsable key or a key that does not match the stored private key
+    raises ReusableConfigurationUnavailable instead of publishing unusable material.
     """
     try:
         key_set = json.loads(stored_jwk)
@@ -472,10 +502,9 @@ class ReusableLtiConfiguration(models.Model):
     def get_runtime_identity(self):
         """Return the stored registration material a runtime request needs.
 
-        A registration is usable only when its stored client ID, signing key pair and one
-        tool key source are present and consistent. Existing rows are never repaired: a
-        missing or invalid value denies the request instead of generating or rotating
-        keys. Launch, presentation and grading settings are not part of this check.
+        Usable only with a client ID, a signing key pair and one tool key source. Rows are never
+        repaired or rotated: a missing or invalid value raises. Launch, presentation and grading
+        settings are not checked here.
         """
         if self.version != self.LTI_1P3:
             raise ReusableConfigurationUnavailable(
@@ -751,12 +780,6 @@ class LtiConfiguration(models.Model):
                 "config_store": _("CONFIG_ON_XBLOCK and CONFIG_EXTERNAL are not supported for "
                                   "LTI 1.3 Proctoring Services."),
             })
-        try:
-            consumer = self.get_lti_consumer()
-        except (NotImplementedError, ReusableConfigurationUnavailable):
-            consumer = None
-        if consumer is None:
-            raise ValidationError(_("Invalid LTI configuration."))
 
     @function_trace('lti_consumer.models.LtiConfiguration.sync_configurations')
     def sync_configurations(self):
@@ -791,161 +814,115 @@ class LtiConfiguration(models.Model):
                     f'Failed to parse main LTI configuration location: {self.location}',
                 )
 
-    def bound_reusable_configuration(self):
-        """
-        Return the registration this placement is bound to.
-
-        Runtime reads never create, attach or repair a binding: an unbound placement
-        cannot serve identity, so the request is denied. The binding is the only source
-        of LTI 1.3 identity; retained passport rows and block fields are not read.
-        """
-        configuration = self.reusable_configuration
-        if configuration is None:
-            raise ReusableConfigurationUnavailable(
-                f"LTI configuration {self.config_id} has no reusable configuration bound."
-            )
-        return configuration
-
-    def get_runtime_identity(self):
-        """Return validated registration material for this placement's runtime identity."""
-        return self.bound_reusable_configuration().get_runtime_identity()
-
     def save(self, *args, **kwargs):
         self.sync_configurations()
         super().save(*args, **kwargs)
 
-    @property
-    def passport_id(self):
-        """
-        Return the reusable configuration's passport ID for this placement.
-        """
-        return self.bound_reusable_configuration().passport_id
-
-    @property
-    def lti_1p3_private_key(self):
-        """
-        Return the platform's private key used in LTI 1.3 authentication flows.
-        """
-        return self.get_runtime_identity().private_key
-
-    @property
-    def lti_1p3_private_key_id(self):
-        """
-        Return the platform's private key ID used in LTI 1.3 authentication flows.
-        """
-        return self.get_runtime_identity().private_key_id
-
-    @property
-    def lti_1p3_public_jwk(self):
-        """
-        Return the platform's public keys used in LTI 1.3 authentication flows.
-        """
-        return self.get_runtime_identity().public_jwk
-
-    @property
-    def lti_1p3_client_id(self):
-        """
-        Return the client ID stored on the reusable configuration.
-        """
-        return self.get_runtime_identity().client_id
-
-    @property
-    def lti_1p3_tool_keyset_url(self):
-        """
-        Return the tool keyset URL stored on the reusable configuration.
-        """
-        return self.get_runtime_identity().tool_keyset_url
-
-    @property
-    def lti_1p3_tool_public_key(self):
-        """
-        Return the tool public key stored on the reusable configuration.
-        """
-        return self.get_runtime_identity().tool_public_key
-
     @cached_property
     def external_config(self):
         """
-        Return the external resuable configuration.
+        Return the provider configuration this row's stored external ID names.
+
+        Row-only compatibility read: launches, tokens and placement-addressed callbacks select
+        the provider from the authored, published reference instead, because nothing keeps
+        this column current. Kept for callers that already hold a row and no content.
         """
+        if not self.external_id:
+            raise ReusableConfigurationUnavailable(
+                f"LTI configuration {self.config_id} has no external configuration ID."
+            )
         return get_external_config_from_filter({}, self.external_id)
 
-    def _get_lti_1p1_consumer(self):
-        """
-        Return a class of LTI 1.1 consumer.
-        """
-        # If LTI configuration is stored in the XBlock.
-        if self.config_store == self.CONFIG_ON_XBLOCK:
-            block = compat.load_enough_xblock(self.location)
-            key, secret = block.lti_provider_key_secret
-            launch_url = block.launch_url
-        elif self.config_store == self.CONFIG_EXTERNAL:
-            key = self.external_config.get("lti_1p1_client_key")
-            secret = self.external_config.get("lti_1p1_client_secret")
-            launch_url = self.external_config.get("lti_1p1_launch_url")
-        else:
-            key = self.lti_1p1_client_key
-            secret = self.lti_1p1_client_secret
-            launch_url = self.lti_1p1_launch_url
+    def get_external_version(self):
+        """Return the LTI version an external configuration supplies.
 
-        return LtiConsumer1p1(launch_url, key, secret)
+        Row-only compatibility read, with the row's stored version as the historical fallback
+        for a provider that omits one. Runtime reads use the authored selection's version.
+        """
+        return self.external_config.get('version') or self.version
 
-    def _lti_1p3_settings(self):
-        """
-        Return this placement's LTI 1.3 launch settings, read from one source.
+    def _get_lti_1p1_consumer(self, resolved):
+        """Return the LTI 1.1 consumer one resolved placement describes.
 
-        The stored ``config_store`` selects the source once for the whole consumer
-        build. An unknown value falls back to the block fields, which is what the
-        individual getters have always done; the consumer itself refuses it.
+        Key and secret come from the registration; the launch URL is the allowlisted setting a
+        placement override may replace.
         """
-        if self.config_store == self.CONFIG_ON_DB:
-            return self._lti_1p3_db_settings()
-        if self.config_store == self.CONFIG_EXTERNAL:
-            return self._lti_1p3_external_settings()
-        return self._lti_1p3_block_settings()
-
-    def _lti_1p3_block_settings(self):
-        """
-        Return the launch settings stored on this placement's block.
-        """
-        block = compat.load_enough_xblock(self.location)
-        return _Lti13Settings(
-            oidc_url=block.lti_1p3_oidc_url,
-            launch_url=block.lti_1p3_launch_url,
-            redirect_uris=choose_lti_1p3_redirect_uris(
-                block.lti_1p3_redirect_uris,
-                block.lti_1p3_launch_url,
-                block.lti_advantage_deep_linking_launch_url,
-            ),
-            deep_linking_launch_url=block.lti_advantage_deep_linking_launch_url,
-            ags_mode=block.lti_advantage_ags_mode,
-            deep_linking_enabled=block.lti_advantage_deep_linking_enabled,
-            nrps_enabled=block.lti_1p3_enable_nrps,
+        configuration = resolved.configuration
+        return LtiConsumer1p1(
+            resolved.settings['launch_url'],
+            configuration.lti_1p1_client_key,
+            configuration.lti_1p1_client_secret,
         )
 
-    def _lti_1p3_db_settings(self):
+    def _get_external_consumer(self, resolved, *, seed_declarative_line_item=True):
+        """Return the consumer the authored external selection of one placement owns.
+
+        The provider the authored reference names supplies the version, identity and launch
+        settings. A provider that omits its version leaves the version this branch resolves, the
+        block's own authored lti_version. No registration, passport row, derived foreign key or
+        stored external ID is read.
         """
-        Return the launch settings stored on this placement.
-        """
-        return _Lti13Settings(
-            oidc_url=self.lti_1p3_oidc_url,
-            launch_url=self.lti_1p3_launch_url,
-            redirect_uris=choose_lti_1p3_redirect_uris(
-                self.lti_1p3_redirect_uris,
-                self.lti_1p3_launch_url,
-                self.lti_advantage_deep_linking_launch_url,
-            ),
-            deep_linking_launch_url=self.lti_advantage_deep_linking_launch_url,
-            ags_mode=self.lti_advantage_ags_mode,
-            deep_linking_enabled=self.lti_advantage_deep_linking_enabled,
-            nrps_enabled=self.lti_advantage_enable_nrps,
+        external = external_config_from_selection(resolved.external_config_id)
+        version = external.get('version') or resolved.version
+        if version == self.LTI_1P1:
+            return LtiConsumer1p1(
+                external.get("lti_1p1_launch_url"),
+                external.get("lti_1p1_client_key"),
+                external.get("lti_1p1_client_secret"),
+            )
+        if version != self.LTI_1P3:
+            raise ReusableConfigurationUnavailable(
+                f"LTI configuration {self.config_id} has no usable external LTI version."
+            )
+
+        settings = self._lti_1p3_external_settings(external)
+        identity = external_registration_identity(external)
+        if identity.deployment_id is None:
+            # A placement keeps the historical single-deployment default.
+            identity = identity._replace(deployment_id="1")
+        # An external provider's launch URL may be replaced by the block's own URL.
+        settings = settings._replace(launch_url=self._external_launch_url(settings.launch_url))
+        return self._build_lti_1p3_consumer(
+            LtiAdvantageConsumer,
+            identity,
+            settings,
+            seed_declarative_line_item=seed_declarative_line_item,
         )
 
-    def _lti_1p3_external_settings(self):
+    def _lti_1p3_settings(self, resolved):
+        """Return the LTI 1.3 launch settings one resolved placement uses.
+
+        Every connection, redirect and Advantage setting comes from the registration, except the
+        allowlisted launch URL, which a placement override may replace. An external configuration
+        supplies its own.
         """
-        Return the launch settings an external configuration supplies.
+        if resolved.external:
+            return self._lti_1p3_external_settings(
+                external_config_from_selection(resolved.external_config_id),
+            )
+        configuration = resolved.configuration
+        launch_url = resolved.settings['lti_1p3_launch_url']
+        return _Lti13Settings(
+            oidc_url=configuration.lti_1p3_oidc_url,
+            launch_url=launch_url,
+            redirect_uris=choose_lti_1p3_redirect_uris(
+                configuration.lti_1p3_redirect_uris,
+                launch_url,
+                configuration.lti_advantage_deep_linking_launch_url,
+            ),
+            deep_linking_launch_url=configuration.lti_advantage_deep_linking_launch_url,
+            ags_mode=configuration.lti_advantage_ags_mode,
+            deep_linking_enabled=configuration.lti_advantage_deep_linking_enabled,
+            nrps_enabled=configuration.lti_advantage_enable_nrps,
+        )
+
+    @staticmethod
+    def _lti_1p3_external_settings(external):
+        """Return the launch settings one provider payload supplies.
+
+        Pure: the caller fetches the provider once and reuses it for the version, identity and
+        settings of the build.
         """
-        external = self.external_config
         return _Lti13Settings(
             oidc_url=external.get('lti_1p3_oidc_url'),
             launch_url=external.get('lti_1p3_launch_url'),
@@ -960,22 +937,6 @@ class LtiConfiguration(models.Model):
             nrps_enabled=external.get('lti_advantage_enable_nrps'),
         )
 
-    def _lti_1p3_identity(self):
-        """
-        Return the identity used to build this placement's consumer.
-
-        An external configuration supplies its own registration identity through the
-        filter. Every other placement reads the registration bound to it, and an
-        unbound or incomplete one is refused instead of falling back.
-        """
-        if self.config_store != self.CONFIG_EXTERNAL:
-            return self.get_runtime_identity()
-        identity = external_registration_identity(self.external_config)
-        if identity.deployment_id is None:
-            # A placement keeps the historical single-deployment default.
-            return identity._replace(deployment_id="1")
-        return identity
-
     def _external_launch_url(self, launch_url):
         """
         Return the block's launch URL when the multiple-launch-URLs feature is on.
@@ -985,21 +946,25 @@ class LtiConfiguration(models.Model):
         block = compat.load_enough_xblock(self.location)
         return block.lti_1p3_launch_url or launch_url
 
-    def get_lti_advantage_ags_mode(self):
+    def get_lti_advantage_ags_mode(self, resolved):
         """
-        Return LTI 1.3 Advantage Assignment and Grade Services mode.
+        Return the Assignment and Grade Services mode one resolved placement uses.
         """
-        return self._lti_1p3_settings().ags_mode
+        return self._lti_1p3_settings(resolved).ags_mode
 
-    def get_lti_advantage_nrps_enabled(self):
+    def get_lti_advantage_nrps_enabled(self, resolved):
         """
-        Return whether LTI 1.3 Advantage Names and Role Provisioning Services is enabled.
+        Return whether Names and Role Provisioning Services one resolved placement uses.
         """
-        return self._lti_1p3_settings().nrps_enabled
+        return self._lti_1p3_settings(resolved).nrps_enabled
 
-    def _setup_lti_1p3_ags(self, consumer, settings):
-        """
-        Set up LTI 1.3 Advantage Assigment and Grades Services.
+    def _setup_lti_1p3_ags(self, consumer, settings, placement_settings=None, *, seed_declarative_line_item=True):
+        """Set up LTI 1.3 Advantage Assignment and Grades Services.
+
+        placement_settings is the resolved allowlist. The published block supplies the dates the
+        allowlist does not carry, and every value for the external mode.
+        seed_declarative_line_item is False for a branch the published callbacks do not serve, so
+        a preview never creates the shared row.
         """
         lti_advantage_ags_mode = settings.ags_mode
 
@@ -1012,37 +977,38 @@ class LtiConfiguration(models.Model):
         # If using the declarative approach, we should create a LineItem if it
         # doesn't exist. This is because on this mode the tool is not able to create
         # and manage lineitems using the AGS endpoints.
-        if not lineitem and lti_advantage_ags_mode == self.LTI_ADVANTAGE_AGS_DECLARATIVE:
-            try:
-                block = compat.load_enough_xblock(self.location)
-            except ValueError:  # There is no location to load the block
-                block = None
-
+        if (not lineitem and lti_advantage_ags_mode == self.LTI_ADVANTAGE_AGS_DECLARATIVE and
+                seed_declarative_line_item):
+            block = self._declarative_line_item_block()
             if block:
                 default_values = {
                     'resource_id': self.location,
-                    'score_maximum': block.weight,
                     'label': block.display_name,
                 }
+                # The resolved weight wins for a reusable placement. The external fallback
+                # reads storage, because the live field would resolve the placement again
+                # from inside its own consumer build.
+                if placement_settings is not None and 'weight' in placement_settings:
+                    default_values['score_maximum'] = placement_settings['weight']
+                else:
+                    default_values['score_maximum'] = read_authored(block, 'weight')
                 if hasattr(block, 'start'):
                     default_values['start_date_time'] = block.start
 
                 if hasattr(block, 'due'):
                     default_values['end_date_time'] = block.due
-            else:
-                # TODO find a way to make these defaults more sensible
-                default_values = {
-                    'resource_id': self.location,
-                    'score_maximum': 100,
-                    'label': 'LTI Consumer at ' + str(self.location)
-                }
 
-            # create LineItem if there is none for current lti configuration
-            lineitem = LtiAgsLineItem.objects.create(
-                lti_configuration=self,
-                resource_link_id=self.location,
-                **default_values
-            )
+                if placement_settings is not None and 'display_name' in placement_settings:
+                    default_values['label'] = placement_settings['display_name']
+
+                label_max_length = LtiAgsLineItem._meta.get_field('label').max_length
+                default_values['label'] = str(default_values['label'] or '')[:label_max_length]
+
+                lineitem = LtiAgsLineItem.objects.create(
+                    lti_configuration=self,
+                    resource_link_id=self.location,
+                    **default_values
+                )
 
         consumer.enable_ags(
             lineitems_url=get_lti_ags_lineitems_url(self.id),
@@ -1052,12 +1018,19 @@ class LtiConfiguration(models.Model):
             )
         )
 
-    def _setup_lti_1p3_deep_linking(self, consumer, settings):
-        """
-        Set up LTI 1.3 Advantage Deep Linking.
+    def _declarative_line_item_block(self):
+        """Return the published block whose content seeds the declarative LineItem, or None."""
+        if self.location is None:
+            return None
+        # pylint: disable=import-outside-toplevel
+        from lti_consumer.plugin.compat import load_published_xblock
+        return load_published_xblock(self.location)
 
-        A consumer implementation that does not support the service is logged instead of
-        failing a build the caller has already committed to.
+    def _setup_lti_1p3_deep_linking(self, consumer, settings):
+        """Set up LTI 1.3 Advantage Deep Linking.
+
+        A consumer that does not support the service is logged, not failed: the caller already
+        committed to this build.
         """
         if not settings.deep_linking_enabled:
             return
@@ -1070,12 +1043,7 @@ class LtiConfiguration(models.Model):
             log.exception("Error setting up LTI 1.3 Advantage Deep Linking: %s", exc)
 
     def _setup_lti_1p3_nrps(self, consumer, settings):
-        """
-        Set up LTI 1.3 Advantage Names and Role Provisioning Services.
-
-        A consumer implementation that does not support the service is logged instead of
-        failing a build the caller has already committed to.
-        """
+        """Set up LTI 1.3 Advantage Names and Role Provisioning Services."""
         if not settings.nrps_enabled:
             return
         try:
@@ -1083,105 +1051,81 @@ class LtiConfiguration(models.Model):
         except NotImplementedError as exc:
             log.exception("Error setting up LTI 1.3 Advantage Names and Role Provisioning Services: %s", exc)
 
-    def _get_lti_1p3_consumer(self):
+    def _get_lti_1p3_consumer(self, resolved, *, seed_declarative_line_item=True):
+        """Return an LTI 1.3 consumer for one resolved reusable placement.
+
+        The registration supplies identity, keys, client ID and deployment ID. The passport table,
+        the derived foreign key and the block are never sources for a reusable placement.
         """
-        Return a class of LTI 1.3 consumer.
+        settings = self._lti_1p3_settings(resolved)
+        identity = resolved.configuration.get_runtime_identity()
 
-        Uses the `config_store` variable to determine where to look for the launch
-        and presentation settings. Identity, signing keys, tool keys, client ID and the
-        deployment ID always come from the reusable configuration bound to this
-        placement; there is no fallback to the retained passport table or the block.
-        An external configuration keeps supplying its own identity.
+        consumer_class = LtiProctoringConsumer if self.lti_1p3_proctoring_enabled else LtiAdvantageConsumer
+        return self._build_lti_1p3_consumer(
+            consumer_class,
+            identity,
+            settings,
+            resolved.settings,
+            seed_declarative_line_item=seed_declarative_line_item,
+        )
+
+    def _build_lti_1p3_consumer(
+        self,
+        consumer_class,
+        identity,
+        settings,
+        placement_settings=None,
+        *,
+        seed_declarative_line_item=True,
+    ):
+        """Build one LTI 1.3 consumer and attach the Advantage services it enables.
+
+        placement_settings is present for a reusable placement. An external configuration omits it
+        and keeps its own block-sourced grading defaults.
         """
-        consumer_class = LtiAdvantageConsumer
-        # LTI Proctoring Services is not currently supported for CONFIG_ON_XBLOCK or CONFIG_EXTERNAL.
-        # NOTE: This currently prevents an LTI Consumer from supporting both the LTI 1.3 proctoring feature and the LTI
-        # Advantage services. We plan to address this. Follow this issue:
-        # https://github.com/openedx/xblock-lti-consumer/issues/303.
-        if self.lti_1p3_proctoring_enabled and self.config_store == self.CONFIG_ON_DB:
-            consumer_class = LtiProctoringConsumer
-
-        if self.config_store not in (self.CONFIG_ON_XBLOCK, self.CONFIG_ON_DB, self.CONFIG_EXTERNAL):
-            # This should not occur, but raise an error if self.config_store is not
-            # CONFIG_ON_XBLOCK, CONFIG_ON_DB or CONFIG_EXTERNAL.
-            raise NotImplementedError
-
-        # One settings source and one construction for every LTI 1.3 consumer.
-        settings = self._lti_1p3_settings()
-        if self.config_store == self.CONFIG_EXTERNAL:
-            # An external provider's launch URL may be replaced by the block's own URL.
-            settings = settings._replace(launch_url=self._external_launch_url(settings.launch_url))
-
-        consumer = build_lti_1p3_consumer(consumer_class, self._lti_1p3_identity(), settings)
+        consumer = build_lti_1p3_consumer(consumer_class, identity, settings)
 
         if isinstance(consumer, LtiAdvantageConsumer):
-            self._setup_lti_1p3_ags(consumer, settings)
+            self._setup_lti_1p3_ags(
+                consumer,
+                settings,
+                placement_settings,
+                seed_declarative_line_item=seed_declarative_line_item,
+            )
             self._setup_lti_1p3_deep_linking(consumer, settings)
             self._setup_lti_1p3_nrps(consumer, settings)
 
         return consumer
 
-    def get_effective_version(self):
-        """
-        Return the LTI version stored by the runtime identity source of this placement.
-
-        When ``config_store == CONFIG_EXTERNAL``, checks the external config
-        for a ``version`` key and returns it.  Falls back to ``self.version``.
-
-        Every other placement reads the stored version of its bound reusable
-        configuration, which is the only place a version may come from. An unbound
-        placement keeps its own version, and a bound row whose version is unassigned
-        reports ``None`` so runtime gates deny it instead of guessing.
-        """
-        if self.config_store == self.CONFIG_EXTERNAL:
-            ext_version = self.external_config.get('version')
-            if ext_version is not None:
-                return ext_version
-            return self.version
-        configuration = self.reusable_configuration
-        if configuration is not None:
-            return configuration.version
-        return self.version
-
     @function_trace('lti_consumer.models.LtiConfiguration.get_lti_consumer')
-    def get_lti_consumer(self):
+    def get_lti_consumer(self, resolved, *, seed_declarative_line_item=True):
+        """Return the consumer for one resolved placement.
+
+        resolved is the caller branch's resolution: published for learners and service callbacks,
+        draft for Studio preview. No stored selection, passport row or derived foreign key is
+        read, so a placement without a usable selection, registration or version cannot be
+        served; an external placement builds from the authored reference its resolution carries
+        and the provider that reference names. seed_declarative_line_item is False when the
+        published callbacks do not serve the caller's branch, so a preview never creates the
+        shared declarative LineItem.
         """
-        Returns an instanced class of LTI 1.1 or 1.3 consumer.
-
-        When using external config, the version from the external config
-        takes priority over the locally stored version to avoid version
-        mismatch crashes. An unassigned version refuses the request instead
-        of silently serving the other version.
-        """
-        effective_version = self.get_effective_version()
-
-        if effective_version is None:
-            raise ReusableConfigurationUnavailable(
-                f"LTI configuration {self.config_id} has no assigned LTI version."
+        if resolved.external:
+            return self._get_external_consumer(
+                resolved,
+                seed_declarative_line_item=seed_declarative_line_item,
             )
+        if resolved.version == self.LTI_1P1:
+            return self._get_lti_1p1_consumer(resolved)
+        return self._get_lti_1p3_consumer(
+            resolved,
+            seed_declarative_line_item=seed_declarative_line_item,
+        )
 
-        configuration = self.reusable_configuration
-        if (
-            self.config_store != self.CONFIG_EXTERNAL and
-            configuration is not None and
-            self.version is not None and
-            configuration.version is not None and
-            self.version != configuration.version
-        ):
-            raise ReusableConfigurationUnavailable(
-                "The placement LTI version does not match its reusable configuration."
-            )
-
-        if effective_version == self.LTI_1P3:
-            return self._get_lti_1p3_consumer()
-
-        return self._get_lti_1p1_consumer()
-
-    def get_lti_1p3_redirect_uris(self):
+    def get_lti_1p3_redirect_uris(self, resolved):
         """
         Return pre-registered redirect uris or sensible defaults
         """
-        return self._lti_1p3_settings().redirect_uris
+        return self._lti_1p3_settings(resolved).redirect_uris
 
     @property
     def pii_share_username(self):
