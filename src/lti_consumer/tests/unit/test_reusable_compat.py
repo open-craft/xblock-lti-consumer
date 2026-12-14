@@ -14,10 +14,11 @@ from unittest.mock import Mock, call, patch
 
 from ccx_keys.locator import CCXLocator
 from django.test import SimpleTestCase
-from opaque_keys.edx.locator import CourseLocator, LibraryLocator
+from opaque_keys.edx.locator import CourseLocator, LibraryLocator, LibraryLocatorV2, LibraryUsageLocatorV2
 
 import lti_consumer
 from lti_consumer.plugin import compat
+from lti_consumer.tests.test_utils import fake_modulestore_branch
 
 CMS_MODULE = 'cms.djangoapps.contentstore.views.course'
 AUTH_MODULE = 'common.djangoapps.student.auth'
@@ -213,6 +214,51 @@ class OtherPlatformAdaptersTests(SimpleTestCase):
             self.assertTrue(compat.user_is_course_admin(user, course_key))
         instructor_role.assert_called_once_with(course_key)
         role.has_user.assert_called_once_with(user)
+
+    def test_the_effective_store_branch_decides(self):
+        """A published-only store serves the block; draft and unknown settings fail closed."""
+        block = SimpleNamespace(
+            is_draft=False,
+            scope_ids=SimpleNamespace(usage_id=SimpleNamespace(branch=None)),
+        )
+        for branch_setting, expected in (
+            ('published-only', True),
+            ('draft-preferred', False),
+            (None, False),
+        ):
+            with fake_modulestore_branch(branch_setting):
+                self.assertIs(compat.serves_the_published_branch(block), expected)
+
+    def test_explicit_draft_markers_win_over_the_store_branch(self):
+        """The legacy mongo draft marker and an explicit draft key are never published."""
+        legacy_draft = SimpleNamespace(
+            is_draft=True,
+            scope_ids=SimpleNamespace(usage_id=SimpleNamespace(branch=None)),
+        )
+        explicit_draft = SimpleNamespace(
+            is_draft=False,
+            scope_ids=SimpleNamespace(usage_id=SimpleNamespace(branch='draft-branch')),
+        )
+        with fake_modulestore_branch('published-only'):
+            self.assertFalse(compat.serves_the_published_branch(legacy_draft))
+            self.assertFalse(compat.serves_the_published_branch(explicit_draft))
+
+    def test_the_store_branch_setting_is_delegated_to(self):
+        """The effective branch comes from the modulestore, not from settings."""
+        block = SimpleNamespace(
+            is_draft=False,
+            scope_ids=SimpleNamespace(usage_id=SimpleNamespace(branch=None)),
+        )
+        with fake_modulestore_branch('published-only') as store:
+            self.assertTrue(compat.serves_the_published_branch(block))
+        store.get_branch_setting.assert_called_once_with()
+
+    def test_a_published_branch_is_read_only_for_a_course_backed_placement(self):
+        """A library key or a missing location has no published course branch to read."""
+        library_key = LibraryUsageLocatorV2(LibraryLocatorV2('OpenX', 'demo'), 'problem', 'block-1')
+
+        self.assertIsNone(compat.load_published_xblock(library_key))
+        self.assertIsNone(compat.load_published_xblock(None))
 
 
 class LazyPlatformImportTests(SimpleTestCase):

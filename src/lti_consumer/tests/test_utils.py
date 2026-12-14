@@ -2,7 +2,10 @@
 Utility functions used within unit tests
 """
 
+import sys
+import types
 import urllib
+from contextlib import ExitStack, contextmanager
 from unittest.mock import Mock, patch
 
 from Cryptodome.PublicKey import RSA
@@ -15,6 +18,32 @@ from xblock.fields import ScopeIds
 from xblock.runtime import DictKeyValueStore, KvsFieldData
 
 FAKE_USER_ID = 'fake_user_id'
+
+
+def fake_modulestore_enum():
+    """Install a fake xmodule.modulestore boundary, as the platform is not a dependency here."""
+    xmodule = types.ModuleType('xmodule')
+    xmodule.__path__ = []
+    modulestore_module = types.ModuleType('xmodule.modulestore')
+    modulestore_module.ModuleStoreEnum = types.SimpleNamespace(
+        Branch=types.SimpleNamespace(draft_preferred='draft-preferred', published_only='published-only'),
+        BranchName=types.SimpleNamespace(draft='draft-branch', published='published-branch'),
+    )
+    xmodule.modulestore = modulestore_module
+    return patch.dict(sys.modules, {'xmodule': xmodule, 'xmodule.modulestore': modulestore_module})
+
+
+@contextmanager
+def fake_modulestore_branch(branch_setting):
+    """Install a fake modulestore reporting ``branch_setting`` for the current request."""
+    store = Mock()
+    store.get_branch_setting.return_value = branch_setting
+    django_module = types.ModuleType('xmodule.modulestore.django')
+    django_module.modulestore = Mock(return_value=store)
+    with ExitStack() as stack:
+        stack.enter_context(fake_modulestore_enum())
+        stack.enter_context(patch.dict(sys.modules, {'xmodule.modulestore.django': django_module}))
+        yield store
 
 
 def make_xblock(xblock_name, xblock_cls, attributes):

@@ -117,6 +117,47 @@ def load_enough_xblock(location: UsageKey):  # pragma: nocover
         return xblock_api.load_block(location, None)
 
 
+def load_published_xblock(location):  # pragma: nocover
+    """Load the published branch of a course block, or None when it has none.
+
+    Library blocks, unsupported keys and missing locations have no published branch here.
+    They return None before any modulestore call instead of failing on the key, and no
+    library block or draft branch is read in their place.
+    """
+    if not isinstance(getattr(location, 'context_key', None), CourseKey):
+        return None
+
+    # pylint: disable=import-error,import-outside-toplevel
+    from xmodule.modulestore import ModuleStoreEnum
+    from xmodule.modulestore.django import modulestore
+    from xmodule.modulestore.exceptions import ItemNotFoundError
+
+    try:
+        return modulestore().get_item(location.for_branch(ModuleStoreEnum.BranchName.published))
+    except ItemNotFoundError:
+        return None
+
+
+def serves_the_published_branch(block):
+    """Return whether this runtime loaded the block from its published branch.
+
+    Block-local markers win: the legacy mongo store records a draft on the item rather than
+    the usage key, and an explicit draft branch is never the served branch. Otherwise the
+    modulestore's effective branch setting decides, so a preview, import or mapped host that
+    selects the draft is not mistaken for published content.
+    """
+    # pylint: disable=import-error,import-outside-toplevel
+    from xmodule.modulestore import ModuleStoreEnum
+    from xmodule.modulestore.django import modulestore
+
+    if getattr(block, 'is_draft', False):
+        return False
+    usage_id = getattr(getattr(block, 'scope_ids', None), 'usage_id', None)
+    if getattr(usage_id, 'branch', None) == ModuleStoreEnum.BranchName.draft:
+        return False
+    return modulestore().get_branch_setting() == ModuleStoreEnum.Branch.published_only
+
+
 def save_xblock(block):  # pragma: nocover
     """
     Save xblock in modulestore or contentstore.
