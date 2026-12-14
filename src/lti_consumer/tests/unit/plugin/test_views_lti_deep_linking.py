@@ -23,9 +23,9 @@ from lti_consumer.utils import cache_lti_1p3_launch_data
 def make_published_block(usage_id, **attributes):
     """Build the published branch of a placement at the placement's own location.
 
-    Runtime reads resolve the published content, not the placement row, so the Deep
-    Linking fixtures author the selection as real XBlock field values at that key. Only
-    the modulestore branch boundary is stubbed here.
+    Deep Linking resolves the published content, not the placement row, so fixtures
+    author the selection as real field values there; only the modulestore boundary is
+    stubbed.
     """
     block = make_xblock('lti_consumer', LtiConsumerXBlock, attributes)
     usage_key = UsageKey.from_string(str(usage_id))

@@ -98,13 +98,8 @@ class OutcomeService:
 
     def __init__(self, xblock, lti_consumer=None, accept_grades_past_due=None, max_score=_MAX_SCORE_NOT_GIVEN):
         """
-        Arguments:
-            xblock: the placement this request addresses.
-            lti_consumer: consumer the caller already resolved for this request. Without
-                it the service builds one and resolves the branch a second time.
-            accept_grades_past_due: resolved deadline setting. None means the block's own
-                field decides, so an explicit falsy override is kept.
-            max_score: already-resolved maximum. When omitted the block resolves its own.
+        Reuse the launch settings so a grade is checked against the same placement, since a
+        None argument means the block's own field decides.
         """
         self.xblock = xblock
         self._lti_consumer = lti_consumer
@@ -113,30 +108,19 @@ class OutcomeService:
 
     @property
     def max_score(self):
-        """The maximum this grade is published against.
-
-        Falls back to the block's own max_score() when the caller passed none.
-        """
         if self._max_score is _MAX_SCORE_NOT_GIVEN:
             return self.xblock.max_score()
         return self._max_score
 
     @property
     def accept_grades_past_due(self):
-        """Whether a grade submitted after the due date is still accepted.
-
-        Falls back to the block's own field when the caller passed none.
-        """
         if self._accept_grades_past_due is None:
             return self.xblock.accept_grades_past_due
         return self._accept_grades_past_due
 
     @property
     def lti_consumer(self):
-        """The LTI 1.1 consumer whose credentials verify this request.
-
-        Built once from the block's own resolution when the caller passed none.
-        """
+        """The LTI 1.1 consumer whose credentials verify this request."""
         if self._lti_consumer is None:
             self._lti_consumer = self.xblock.get_lti_consumer()
         return self._lti_consumer

@@ -243,8 +243,7 @@ class LtiNrpsContextMembershipViewsetTestCase(LtiNrpsTestCase):
 
     def test_nrps_disabled_on_registration(self):
         """
-        Test that the endpoint returns 403 and does not fetch members when
-        NRPS is disabled on the registration, even with a correctly scoped token.
+        NRPS is a registration setting, so disabling it there denies before members are read.
         """
         self.configuration.lti_advantage_enable_nrps = False
         self.configuration.save()

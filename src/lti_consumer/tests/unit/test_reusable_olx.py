@@ -1,6 +1,4 @@
-"""
-J8: authored reusable selections and overrides survive OLX export/import.
-"""
+"""Authored reusable selections and overrides must survive OLX export and import."""
 from itertools import product
 from unittest.mock import patch
 
@@ -30,7 +28,6 @@ class TestReusableOlx(SimpleTestCase):
         return LtiConsumerXBlock.parse_xml(node, runtime, keys)
 
     def export(self, block):
-        """Serialize through bytes so XML escaping and empty attributes are exercised."""
         node = etree.Element("lti_consumer")
         block.add_xml_to_node(node)
         return etree.fromstring(etree.tostring(node))
@@ -58,7 +55,6 @@ class TestReusableOlx(SimpleTestCase):
 
     @ddt.data(None, "", REFERENCE)
     def test_authored_reference_presence_round_trip(self, reference):
-        """An explicit blank exports as an empty attribute, not an absent attribute."""
         block = self.parse({})
         if reference is not None:
             block.reusable_configuration_id = reference
@@ -80,7 +76,6 @@ class TestReusableOlx(SimpleTestCase):
 
     @ddt.data(REFERENCE, "malformed-reference")
     def test_import_preserves_unresolved_reference_and_input_xml(self, reference):
-        """Transport does not resolve, clear or rewrite an unavailable selection."""
         node = etree.Element("lti_consumer", reusable_configuration_id=reference)
         original = etree.tostring(node)
         destination = self.parse({})
@@ -107,7 +102,6 @@ class TestReusableOlx(SimpleTestCase):
         self.assertNotIn("lti_1p3_tool_public_key", serialized)
 
     def test_a_stored_legacy_reference_exports_as_the_reference(self):
-        """A block storing only the legacy UUID exports it as the canonical reference."""
         block = self.parse({})
         block.lti_1p3_passport_id = LEGACY_REFERENCE
         block.save()
@@ -127,7 +121,6 @@ class TestReusableOlx(SimpleTestCase):
         self.assertFalse(imported.lti_1p3_passport_id)
 
     def test_a_stored_explicit_blank_reference_wins_over_the_legacy_reference(self):
-        """An explicit canonical blank exports as blank, so the legacy UUID never returns."""
         block = self.parse({})
         block.lti_1p3_passport_id = LEGACY_REFERENCE
         block.reusable_configuration_id = ""
@@ -156,14 +149,12 @@ class TestReusableOlx(SimpleTestCase):
         {"launch_target": "popup"},
     )
     def test_override_values_must_match_their_field_declaration(self, overrides):
-        """An allowlisted override must have the type, and declared value, of its block field."""
         block = self.parse({})
         with self.assertRaises(ValueError):
             block.placement_overrides = overrides
 
     @ddt.data(-1, -0.5, float("inf"), float("nan"))
     def test_a_weight_override_must_be_finite_and_non_negative(self, weight):
-        """The authored weight honours the field's declared minimum and finiteness."""
         block = self.parse({})
         with self.assertRaises(ValueError):
             block.placement_overrides = {"weight": weight}
@@ -175,17 +166,12 @@ class TestReusableOlx(SimpleTestCase):
 
     @ddt.data(0, 0.0, 2, 2.5)
     def test_zero_and_positive_weights_are_valid_overrides(self, weight):
-        """Zero and positive weights stay valid authored overrides."""
         block = self.parse({})
         block.placement_overrides = {"weight": weight}
         self.assertEqual(block.placement_overrides, {"weight": weight})
 
     def test_a_stored_override_map_drops_unusable_entries(self):
-        """
-        A map stored before validation existed is filtered on read, never raised on.
-
-        The unusable entry falls back to inheritance; the usable ones stay exactly stored.
-        """
+        """A map stored before validation existed is filtered on read, never raised on."""
         field = LtiConsumerXBlock.placement_overrides
 
         self.assertEqual(
@@ -202,13 +188,12 @@ class TestReusableOlx(SimpleTestCase):
 
     @ddt.data(None, [], "not-a-map", 3)
     def test_a_stored_value_that_is_not_a_map_reads_as_empty(self, stored):
-        """A stored non-map cannot break a launch: it reads as no overrides at all."""
+        """A stored non-map cannot break a launch, so it reads as no overrides at all."""
         field = LtiConsumerXBlock.placement_overrides
         self.assertEqual(field.from_json(stored), {})
 
     @ddt.data("null", '{"button_text": null}', '["not-a-map"]', '{"launch_target": "popup"}', '{"weight": -1}')
     def test_invalid_overrides_rejected_on_import(self, serialized):
-        """OLX cannot introduce null inheritance markers."""
         with self.assertRaises((TypeError, ValueError)):
             self.parse({"placement_overrides": serialized})
 
@@ -253,7 +238,6 @@ class TestReusableOlx(SimpleTestCase):
         self.assertEqual(block.fields["weight"].from_string(exported.get("weight")), 7.5)
 
     def test_authored_grading_fields_round_trip_without_resolving(self):
-        """Import and export keep the authored grading values, including explicit falsy ones."""
         imported = self.parse({
             "reusable_configuration_id": REFERENCE,
             "has_score": "False",

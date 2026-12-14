@@ -216,7 +216,6 @@ class OtherPlatformAdaptersTests(SimpleTestCase):
         role.has_user.assert_called_once_with(user)
 
     def test_the_effective_store_branch_decides(self):
-        """A published-only store serves the block; draft and unknown settings fail closed."""
         block = SimpleNamespace(
             is_draft=False,
             scope_ids=SimpleNamespace(usage_id=SimpleNamespace(branch=None)),
@@ -230,7 +229,6 @@ class OtherPlatformAdaptersTests(SimpleTestCase):
                 self.assertIs(compat.serves_the_published_branch(block), expected)
 
     def test_explicit_draft_markers_win_over_the_store_branch(self):
-        """The legacy mongo draft marker and an explicit draft key are never published."""
         legacy_draft = SimpleNamespace(
             is_draft=True,
             scope_ids=SimpleNamespace(usage_id=SimpleNamespace(branch=None)),
@@ -244,7 +242,6 @@ class OtherPlatformAdaptersTests(SimpleTestCase):
             self.assertFalse(compat.serves_the_published_branch(explicit_draft))
 
     def test_the_store_branch_setting_is_delegated_to(self):
-        """The effective branch comes from the modulestore, not from settings."""
         block = SimpleNamespace(
             is_draft=False,
             scope_ids=SimpleNamespace(usage_id=SimpleNamespace(branch=None)),
@@ -254,7 +251,6 @@ class OtherPlatformAdaptersTests(SimpleTestCase):
         store.get_branch_setting.assert_called_once_with()
 
     def test_a_published_branch_is_read_only_for_a_course_backed_placement(self):
-        """A library key or a missing location has no published course branch to read."""
         library_key = LibraryUsageLocatorV2(LibraryLocatorV2('OpenX', 'demo'), 'problem', 'block-1')
 
         self.assertIsNone(compat.load_published_xblock(library_key))

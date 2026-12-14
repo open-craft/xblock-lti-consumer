@@ -32,12 +32,7 @@ from .utils import (
 
 
 def get_placement_configuration(block):
-    """Return the block's existing placement row, never creating one.
-
-    The row, its derived foreign key and the published usage index are created by the
-    publishing path, not by a launch, a callback, a preview or a presentation read. A missing
-    row raises MissingServiceRow.
-    """
+    """Publishing owns placement creation, so launches must not create missing rows."""
     try:
         return LtiConfiguration.objects.get(location=block.scope_ids.usage_id)
     except LtiConfiguration.DoesNotExist as exc:
@@ -45,7 +40,7 @@ def get_placement_configuration(block):
 
 
 def get_placement_configuration_by_config_id(config_id):
-    """Return the placement service row a callback addresses, without creating one."""
+    """Callbacks must not provision, so a missing or malformed ID is a typed failure."""
     try:
         return LtiConfiguration.objects.get(config_id=config_id)
     except (LtiConfiguration.DoesNotExist, ValidationError) as exc:
@@ -53,12 +48,7 @@ def get_placement_configuration_by_config_id(config_id):
 
 
 def resolve_published_placement(config_id):
-    """Return the placement row and its published-branch resolution for a callback.
-
-    A location-less row is a standalone service row with no published branch, so the read
-    fails with MissingPublishedBlock before any modulestore work. Standalone support is a
-    release decision, not a fallback here.
-    """
+    """A location-less row has no published branch, so it fails before any modulestore work."""
     placement = get_placement_configuration_by_config_id(config_id)
     if placement.location is None:
         raise MissingPublishedBlock(placement.location)
@@ -66,38 +56,25 @@ def resolve_published_placement(config_id):
 
 
 def config_id_for_block(block):
-    """Returns the externally facing config_id of the placement this block serves.
-
-    Read only, never created. Suitable for launch data or get_consumer.
-    """
+    """Read only, so asking for a config ID never provisions a row."""
     return get_placement_configuration(block).config_id
 
 
 def get_lti_consumer_for_block(block):
-    """Return the consumer for the caller's branch of this block.
-
-    The block passed in is already from the branch being served: published for a learner
-    launch, draft for Studio preview.
+    """The block passed in is already from the branch being served: published for a learner, draft for
+    a preview.
     """
     return get_placement_configuration(block).get_lti_consumer(resolve(block))
 
 
 def get_lti_consumer(config_id):
-    """Retrieves the LTI Consumer instance for a placement-addressed service callback.
-
-    A callback serves the published branch only; nothing is created or repaired here.
-    """
+    """A callback serves the published branch only and repairs nothing."""
     placement, resolved = resolve_published_placement(config_id)
     return placement.get_lti_consumer(resolved)
 
 
 def get_lti_1p3_launch_info(launch_data, resolved=None):
-    """Retrieves the Client ID, Keyset URL and other urls used to configure a LTI tool.
-
-    resolved is the caller branch's resolution. When it is omitted, the published placement is
-    resolved from launch_data.config_id, as a service callback does. Identity comes from the
-    resolution only.
-    """
+    """Identity comes from the resolution only, never from the stored row."""
     lti_config, resolved = _launch_placement(launch_data, resolved)
     lti_consumer = lti_config.get_lti_consumer(resolved)
 
@@ -155,11 +132,7 @@ def get_lti_1p3_launch_start_url(
     dl_content_id=None,
     resolved=None,
 ):
-    """Computes and retrieves the LTI URL that starts the OIDC flow.
-
-    Pass resolved when the caller already holds its branch's resolution; otherwise the
-    published branch is resolved.
-    """
+    """A caller that passes no resolution gets the published branch resolved for it."""
     placement, resolved = _launch_placement(launch_data, resolved)
     lti_consumer = placement.get_lti_consumer(resolved)
 
@@ -178,7 +151,9 @@ def get_lti_1p3_launch_start_url(
 
 
 def _launch_placement(launch_data, resolved):
-    """Return the placement row and the resolution a launch or callback serves."""
+    """A caller that already holds its branch's resolution keeps it, so a draft build is not replaced
+    by the published one.
+    """
     if resolved is not None:
         return get_placement_configuration_by_config_id(launch_data.config_id), resolved
     return resolve_published_placement(launch_data.config_id)
@@ -188,16 +163,7 @@ def get_lti_1p3_content_url(
     launch_data,
     resolved=None,
 ):
-    """
-    Computes and returns which URL the LTI consumer should launch to.
-
-    This can return:
-    1. A LTI Launch link if:
-        a. No deep linking is set
-        b. Deep Linking is configured, but a single ltiResourceLink was selected.
-    2. The Deep Linking content presentation URL if there's more than one
-        Lti DL content in the database.
-    """
+    """A single resource link launches directly; several content items need the presentation page."""
     placement, resolved = _launch_placement(launch_data, resolved)
 
     # List content items
