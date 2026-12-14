@@ -1,10 +1,4 @@
-"""Whether a placement's published branch carries the same authored launch inputs.
-
-A draft may start a launch only when the published branch matches it: same config
-reference, same allowlist overrides, same external fields and PII selections. An
-override stored on the draft counts even when it equals the registration default.
-Reads only. A branch that will not load counts as absent.
-"""
+"""LTI 1.3 callbacks use published settings, so a divergent draft cannot complete a launch."""
 
 import logging
 
@@ -21,7 +15,7 @@ PII_SHARING_SELECTIONS = (
 
 
 def is_already_published(block):
-    """Return whether ``block`` is already the published branch this runtime serves."""
+    """A runtime that already serves published content needs no comparison."""
     try:
         return compat.serves_the_published_branch(block)
     except Exception:  # pylint: disable=broad-except
@@ -33,7 +27,7 @@ def is_already_published(block):
 
 
 def serves_published(block, resolved):
-    """Return whether ``block``'s published branch has the same authored launch inputs."""
+    """An override stored on the draft counts even when it equals the registration default."""
     if is_already_published(block):
         return True
     try:
