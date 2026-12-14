@@ -22,6 +22,8 @@ from .lti_1p1.oauth import verify_oauth_body_signature
 
 log = logging.getLogger(__name__)
 
+_MAX_SCORE_NOT_GIVEN = object()
+
 
 def parse_grade_xml_body(body):
     """
@@ -94,8 +96,34 @@ class OutcomeService:
     https://www.imsglobal.org/specs/ltiomv1p0
     """
 
-    def __init__(self, xblock):
+    def __init__(self, xblock, lti_consumer=None, accept_grades_past_due=None, max_score=_MAX_SCORE_NOT_GIVEN):
+        """
+        Reuse the launch settings so a grade is checked against the same placement, since a
+        None argument means the block's own field decides.
+        """
         self.xblock = xblock
+        self._lti_consumer = lti_consumer
+        self._accept_grades_past_due = accept_grades_past_due
+        self._max_score = max_score
+
+    @property
+    def max_score(self):
+        if self._max_score is _MAX_SCORE_NOT_GIVEN:
+            return self.xblock.max_score()
+        return self._max_score
+
+    @property
+    def accept_grades_past_due(self):
+        if self._accept_grades_past_due is None:
+            return self.xblock.accept_grades_past_due
+        return self._accept_grades_past_due
+
+    @property
+    def lti_consumer(self):
+        """The LTI 1.1 consumer whose credentials verify this request."""
+        if self._lti_consumer is None:
+            self._lti_consumer = self.xblock.get_lti_consumer()
+        return self._lti_consumer
 
     def handle_request(self, request):
         """
@@ -164,7 +192,7 @@ class OutcomeService:
         }
         request_body = request.body.decode('utf-8')
 
-        if not self.xblock.accept_grades_past_due and self.xblock.is_past_due():
+        if not self.accept_grades_past_due and self.xblock.is_past_due():
             failure_values['imsx_description'] = "Grade is past due"
             return response_xml_template.format(**failure_values)
 
@@ -178,7 +206,7 @@ class OutcomeService:
             return response_xml_template.format(**failure_values)
 
         # Verify OAuth signing.
-        secret = self.xblock.get_lti_consumer().oauth_secret
+        secret = self.lti_consumer.oauth_secret
         if settings.DEBUG:
             log.debug(
                 "[LTI]: verifying OAuth body signature for outcomes. service_url=%s request.url=%s",
@@ -203,7 +231,7 @@ class OutcomeService:
             return response_xml_template.format(**failure_values)
 
         if action == 'replaceResultRequest':
-            self.xblock.set_user_module_score(real_user, score, self.xblock.max_score())
+            self.xblock.set_user_module_score(real_user, score, self.max_score)
 
             values = {
                 'imsx_codeMajor': 'success',

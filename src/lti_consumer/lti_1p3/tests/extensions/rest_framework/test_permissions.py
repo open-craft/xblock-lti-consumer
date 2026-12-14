@@ -9,12 +9,15 @@ from Cryptodome.PublicKey import RSA
 from django.test.testcases import TestCase
 
 from lti_consumer.lti_1p3.consumer import LtiConsumer1p3
+from lti_consumer.lti_xblock import LtiConsumerXBlock
 from lti_consumer.models import LtiConfiguration
 from lti_consumer.lti_1p3.extensions.rest_framework.permissions import (
     LtiAgsPermissions,
     LtiNrpsContextMembershipsPermissions,
     LtiProctoringAcsPermissions,
 )
+from lti_consumer.resolver import resolve
+from lti_consumer.tests.test_utils import make_reusable_configuration, make_xblock
 
 
 # Variables required for testing and verification
@@ -59,8 +62,17 @@ class TestLtiAuthentication(TestCase):
         )
 
         # Create mock request
+        self.registration = make_reusable_configuration(
+            lti_1p3_launch_url='http://tool.example/launch',
+            lti_advantage_enable_nrps=True,
+        )
+        self.resolved = resolve(make_xblock('lti_consumer', LtiConsumerXBlock, {
+            'reusable_configuration_id': str(self.registration.passport_id),
+        }))
         self.mock_request = MagicMock()
         self.mock_request.lti_consumer = self.lti_consumer
+        self.mock_request.lti_configuration = self.lti_configuration
+        self.mock_request.lti_resolved = self.resolved
 
     def _make_token(self, scopes):
         """

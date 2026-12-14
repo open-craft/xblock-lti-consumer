@@ -15,6 +15,14 @@ Please See the `releases tab <https://github.com/openedx/xblock-lti-consumer/rel
 
 Unreleased
 ----------
+* Fix: external placements now use the provider and LTI version the published block
+  authors, not a stored copy that could be stale. Launches, the public keyset, tokens,
+  Deep Linking, proctoring, AGS/NRPS and the LTI 1.1 outcomes and result services all
+  address the tool the content selects.
+* Restore the public one-argument ``get_lti_1p3_launch_info(launch_data)`` call.
+  Without an explicit ``resolved`` argument it resolves the published placement,
+  as a service callback does. A location-less row has no published branch and
+  fails with ``MissingPublishedBlock``; standalone support is not a fallback.
 * Security: deny the AGS endpoints with HTTP 403 when Assignment and Grades
   Services is disabled on the LTI configuration. A tool could still create line
   items and post scores, which reached the gradebook on a graded block.
