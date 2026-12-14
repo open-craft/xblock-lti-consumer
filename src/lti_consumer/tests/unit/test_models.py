@@ -39,11 +39,8 @@ DEEP_LINK_URL = 'http://tool.example/deep-link/launch'
 
 
 def resolved_placement(configuration, version=None, **settings):
-    """Return the resolution the model consumes for one saved registration.
-
-    The resolver owns how the full settings dictionary is built and is tested there. These
-    tests pin the model's side of the contract: it takes the version and identity from the
-    resolution's registration and reads only the two allowlisted launch URL keys.
+    """Only the model's side is pinned here; the resolver owns how the full settings dictionary is
+    built.
     """
     values = {'launch_url': LAUNCH_URL, 'lti_1p3_launch_url': LAUNCH_URL}
     values.update(settings)
@@ -144,7 +141,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         )
 
     def resolved_external(self, external_config_id='test:external', version=LtiConfiguration.LTI_1P3):
-        """Return the resolution an external placement reports: no registration, authored inputs."""
         return ResolvedPlacement(
             configuration=None,
             version=version,
@@ -170,12 +166,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         lti_1p1_mock.assert_called_once()
 
     def test_an_unrecognized_stored_config_store_cannot_select_a_consumer(self):
-        """
-        An unknown stored config_store value has no effect.
-
-        The stored selection used to raise NotImplementedError for an unknown value. Now
-        the resolved version alone picks the builder.
-        """
         self.lti_1p3_config.config_store = 'edX'
         resolved = resolved_placement(self.reusable_configuration)
 
@@ -185,13 +175,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         lti_1p3_mock.assert_called_once_with(resolved, seed_declarative_line_item=True)
 
     def test_an_external_placement_without_an_authored_external_id_fails_closed(self):
-        """
-        A blank authored provider reference is a typed failure, never a read of every config.
-
-        The row's stored copy is not a fallback: a runtime read selects the provider from the
-        content's authored reference, and the filter with no ID would return every
-        configuration as if it were this placement's.
-        """
+        """A blank reference must fail rather than read every configuration."""
         with patch('lti_consumer.models.get_external_config_from_filter') as filter_mock:
             with self.assertRaises(ReusableConfigurationUnavailable):
                 self.lti_1p1_external.get_lti_consumer(self.resolved_external(external_config_id=''))
@@ -199,7 +183,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         filter_mock.assert_not_called()
 
     def test_the_row_only_external_compatibility_read_keeps_its_blank_id_guard(self):
-        """The row-only compatibility read still denies a row carrying no stored provider."""
         self.lti_1p1_external.external_id = None
         self.lti_1p1_external.save()
 
@@ -242,9 +225,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
     def test_get_lti_consumer_external_config_version_takes_priority(
         self, mock_filter, mock_build, mock_1p1, _multiple_launch_urls
     ):
-        """
-        The provider's own version selects the consumer for an external placement.
-        """
         # External config returns LTI 1.3, even though the row and the branch say LTI 1.1.
         mock_filter.return_value = {
             "version": LtiConfiguration.LTI_1P3,
@@ -269,12 +249,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
     def test_a_provider_without_a_version_uses_the_authored_version_not_the_row(
         self, mock_filter, mock_consumer
     ):
-        """
-        An unversioned provider leaves the version the branch authors, never the stored column.
-
-        Nothing keeps the row's version current, so it cannot decide what an external
-        placement's launch dispatches as.
-        """
+        """Nothing keeps the row's version current, so it cannot decide the launch."""
         mock_filter.return_value = {
             "lti_1p1_client_key": "client_key",
             "lti_1p1_client_secret": "secret",
@@ -296,11 +271,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
     def test_get_external_version_falls_back_on_external_without_version(
         self, mock_filter
     ):
-        """
-        The row-only compatibility read keeps the stored version as its fallback.
-
-        Runtime reads take the authored version instead; this pins the legacy API only.
-        """
+        """Legacy row-only API; runtime reads take the authored version."""
         mock_filter.return_value = {"lti_1p3_client_id": "test"}
         config = LtiConfiguration.objects.create(
             version=LtiConfiguration.LTI_1P1,
@@ -327,11 +298,8 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
 
     @patch('lti_consumer.models.get_external_config_from_filter')
     def test_lti_consumer_ags_enabled(self, filter_mock):
-        """
-        Check if LTI AGS is properly included when block is graded.
-
-        The registration owns the AGS mode: the external provider's value, the block's
-        value and the placement's stored value are all present and none of them is read.
+        """The registration owns the AGS mode, even though the provider, block and stored values are
+        all set.
         """
         filter_mock.return_value = {'lti_advantage_ags_mode': 'external'}
         self.reusable_configuration.lti_advantage_ags_mode = 'programmatic'
@@ -361,9 +329,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
     @patch('lti_consumer.models.get_external_config_from_filter')
     @patch('lti_consumer.models.external_multiple_launch_urls_enabled')
     def test_lti_consumer_ags_enabled_for_external_config(self, multiple_launch_urls_mock, filter_mock):
-        """
-        An external configuration still supplies the AGS mode the consumer publishes.
-        """
         multiple_launch_urls_mock.return_value = False
         filter_mock.return_value = {
             'lti_1p3_launch_url': LAUNCH_URL,
@@ -389,11 +354,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         )
 
     def test_get_lti_advantage_ags_mode(self):
-        """
-        Check if LTI AGS is properly returned.
-
-        The registration's mode wins over the block's and the placement's stored one.
-        """
+        """The registration's mode wins over the block's and the stored one."""
         self.reusable_configuration_db.lti_advantage_ags_mode = 'programmatic'
         self.reusable_configuration_db.save()
         self.xblock.lti_advantage_ags_mode = 'XBlock'
@@ -409,9 +370,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
 
     @patch('lti_consumer.models.get_external_config_from_filter')
     def test_get_lti_advantage_ags_mode_for_external_config(self, filter_mock):
-        """
-        An external configuration keeps supplying its own AGS mode.
-        """
         filter_mock.return_value = {'lti_advantage_ags_mode': 'external'}
 
         self.assertEqual(
@@ -456,12 +414,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         )
 
     def test_declarative_lineitem_uses_the_resolved_grading_settings(self):
-        """
-        The registration's allowlisted weight and display name label the LineItem.
-
-        The block carries different values, and is only the source for the dates, which
-        are not allowlisted.
-        """
+        """Only the dates come from the block, because the allowlist does not carry them."""
         self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
         self.reusable_configuration.grade_weight = 7
         self.reusable_configuration.display_name = 'Registration display name'
@@ -486,12 +439,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.assertEqual(lineitem.end_date_time, self.xblock.due)
 
     def test_a_long_registration_name_seeds_a_valid_lineitem_label(self):
-        """
-        A registration name longer than the LineItem column still launches.
-
-        The seeded label is bounded to the column limit; the registration name itself
-        stays exactly as authored.
-        """
+        """The label is bounded to the column limit while the registration name stays as authored."""
         label_max_length = LtiAgsLineItem._meta.get_field('label').max_length
         long_name = 'Registration ' + ('x' * 200)
         self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
@@ -512,12 +460,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.assertEqual(self.reusable_configuration.display_name, long_name)
 
     def test_declarative_lineitem_keeps_a_falsy_resolved_value(self):
-        """
-        An explicit zero weight and blank display name are authoritative, not the block's.
-
-        The resolved settings decide by key presence, so a falsy value is never replaced
-        by the block's non-zero weight or non-blank name.
-        """
+        """Key presence decides, so a zero weight is never replaced by the block's."""
         self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
         self.reusable_configuration.grade_weight = 5.0
         self.reusable_configuration.display_name = 'Registration display name'
@@ -534,7 +477,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.assertEqual(lineitem.label, '')
 
     def test_declarative_lineitem_is_reused_instead_of_recreated(self):
-        """An existing LineItem is reused; a later build does not relabel or recreate it."""
         self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
         self.reusable_configuration.save()
         existing = LtiAgsLineItem.objects.create(
@@ -555,13 +497,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.assertEqual(existing.score_maximum, 4.0)
 
     def test_a_preview_build_does_not_seed_the_declarative_line_item(self):
-        """
-        A branch the published callbacks do not serve never creates the shared LineItem.
-
-        The preview tool still enables the service, and the next published build creates
-        the row with the published weight and label, so a draft title or weight can never
-        become the shared declarative label.
-        """
+        """A preview must never publish its draft title or weight as the shared label."""
         self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
         self.reusable_configuration.grade_weight = 7
         self.reusable_configuration.display_name = 'Published label'
@@ -592,7 +528,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.assertEqual(lineitem.label, 'Published label')
 
     def test_a_preview_build_reuses_an_existing_declarative_line_item(self):
-        """A preview build reads an existing row; only creation of a new one is withheld."""
         self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
         self.reusable_configuration.save()
         existing = LtiAgsLineItem.objects.create(
@@ -614,12 +549,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.assertEqual(existing.score_maximum, 4.0)
 
     def test_the_declarative_lineitem_takes_the_published_dates(self):
-        """
-        The shared LineItem is seeded from the published branch, never from the draft.
-
-        The dates are content values the allowlist does not carry; the draft's own dates
-        are what a Studio preview or an LMS staff preview would show.
-        """
+        """The dates come from the published branch, because the allowlist does not carry them."""
         self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
         self.reusable_configuration.save()
         published_start = datetime.now(timezone.utc)
@@ -640,7 +570,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.assertEqual(lineitem.end_date_time, published_due)
 
     def test_a_row_without_a_published_block_keeps_no_declarative_lineitem(self):
-        """A row with no published content seeds no shared LineItem; a later build can."""
         self.reusable_configuration.lti_advantage_ags_mode = 'declarative'
         self.reusable_configuration.save()
         self._published_block_patch.return_value = None
@@ -655,7 +584,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
     def test_an_external_preview_build_does_not_seed_the_declarative_line_item(
         self, multiple_launch_urls_mock, filter_mock,
     ):
-        """An external configuration's preview build withholds the shared LineItem too."""
         multiple_launch_urls_mock.return_value = False
         filter_mock.return_value = {
             'lti_1p3_launch_url': LAUNCH_URL,
@@ -674,9 +602,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
     @patch('lti_consumer.models.get_external_config_from_filter')
     @patch('lti_consumer.models.external_multiple_launch_urls_enabled')
     def test_lti_consumer_ags_declarative_for_external_config(self, multiple_launch_urls_mock, filter_mock):
-        """
-        An external configuration's declarative mode still creates the block's LineItem.
-        """
         multiple_launch_urls_mock.return_value = False
         filter_mock.return_value = {
             'lti_1p3_launch_url': LAUNCH_URL,
@@ -707,7 +632,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
     def test_a_long_block_name_seeds_a_valid_external_lineitem_label(
         self, multiple_launch_urls_mock, filter_mock,
     ):
-        """A long block display name is bounded for the external branch too."""
         label_max_length = LtiAgsLineItem._meta.get_field('label').max_length
         long_name = 'Block ' + ('y' * 200)
         multiple_launch_urls_mock.return_value = False
@@ -727,9 +651,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.assertEqual(self.xblock.display_name, long_name)
 
     def test_lti_consumer_deep_linking_enabled(self):
-        """
-        Check if LTI DL is properly instanced when configured on the registration.
-        """
         self.reusable_configuration.lti_advantage_deep_linking_enabled = True
         self.reusable_configuration.save()
 
@@ -746,9 +667,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
     def test_lti_consumer_deep_linking_enabled_for_external_config(
         self, multiple_launch_urls_mock, filter_mock,
     ):
-        """
-        Check that an external configuration's DL setting is instanced.
-        """
         multiple_launch_urls_mock.return_value = False
         filter_mock.return_value = {
             'lti_1p3_launch_url': LAUNCH_URL,
@@ -761,12 +679,8 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.assertTrue(consumer.dl)
 
     def test_consumer_deep_linking_comes_from_the_registration(self):
-        """
-        The registration owns the DL switch and URL; the block and the stored row do not.
-
-        The removed "stored source" selection no longer exists: every reusable placement
-        reads the registration it resolved to, and the block and row carry different,
-        conflicting values that must not be read.
+        """The block and the row carry different values, so reading either instead of the registration
+        would show up.
         """
         self.reusable_configuration_db.lti_advantage_deep_linking_enabled = True
         self.reusable_configuration_db.lti_advantage_deep_linking_launch_url = 'http://registration.example/dl'
@@ -784,9 +698,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.assertEqual(consumer.dl.deep_linking_launch_url, 'http://registration.example/dl')
 
     def test_consumer_deep_linking_disabled_on_the_registration(self):
-        """
-        A registration that disables DL yields no service, whatever the block enables.
-        """
         self.reusable_configuration.lti_advantage_deep_linking_enabled = False
         self.reusable_configuration.save()
         self.xblock.lti_advantage_deep_linking_enabled = True
@@ -819,9 +730,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.assertIsNone(consumer.nrps)
 
     def test_get_lti_advantage_nrps_enabled(self):
-        """
-        Check the NRPS enable flag comes from the registration, not the block.
-        """
         self.reusable_configuration_db.lti_advantage_enable_nrps = True
         self.reusable_configuration_db.save()
         self.xblock.lti_advantage_enable_nrps = False
@@ -834,9 +742,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
 
     @patch('lti_consumer.models.get_external_config_from_filter')
     def test_get_lti_advantage_nrps_enabled_for_external_config(self, filter_mock):
-        """
-        An external configuration keeps supplying its own NRPS flag.
-        """
         filter_mock.return_value = {'lti_advantage_enable_nrps': True}
 
         self.assertTrue(
@@ -995,12 +900,7 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
             placement.clean()
 
     def test_get_redirect_uris_default_to_the_registration_urls(self):
-        """
-        Default redirect URIs come from the registration, not the block or stored row.
-
-        The block and the placement row carry different URLs here, so reading either
-        source would show up in the result.
-        """
+        """The block and the row carry different URLs, so reading either would show up in the result."""
         self.reusable_configuration_db.lti_1p3_launch_url = LAUNCH_URL
         self.reusable_configuration_db.lti_advantage_deep_linking_launch_url = DEEP_LINK_URL
         self.reusable_configuration_db.lti_1p3_redirect_uris = []
@@ -1017,7 +917,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         ) == [LAUNCH_URL, DEEP_LINK_URL]
 
     def test_get_redirect_uris_prefer_the_registration_overrides(self):
-        """A registration's pre-registered redirect URIs win over its launch URLs."""
         self.reusable_configuration_db.lti_1p3_redirect_uris = ['http://other.url']
         self.reusable_configuration_db.save()
 
@@ -1137,11 +1036,8 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         self.assertEqual(passport.lti_1p3_client_id, 'legacy-client-id')
 
     def test_unbound_placement_denies_identity_without_writing(self):
-        """
-        An unbound placement denies identity and never creates or attaches a registration.
-
-        Selection is the runtime's only identity source, so an unselected placement is
-        refused before any model read.
+        """Selection is the only identity source, so an unselected placement is refused before any
+        model read.
         """
         xblock = make_xblock('lti_consumer', LtiConsumerXBlock, self.xblock_attributes)
         xblock.reusable_configuration_id = ''
@@ -1216,12 +1112,8 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
         )
 
     def test_effective_version_reads_the_reusable_configuration(self):
-        """
-        A placement bound to a registration of another version builds that version's consumer.
-
-        The removed get_effective_version read a stored version of record. The
-        registration's version now governs and the placement's stored version is neither
-        compared nor changed.
+        """The registration's version governs; the stored placement version is neither compared nor
+        changed.
         """
         self.reusable_configuration_db.version = LtiConfiguration.LTI_1P1
         self.reusable_configuration_db.lti_1p1_launch_url = LAUNCH_URL
@@ -1252,12 +1144,6 @@ class TestLtiConfigurationModel(TestBaseWithPatch):
     def test_version_mismatch_refuses_a_consumer_without_changing_versions(
         self, placement_version, configuration_version,
     ):
-        """
-        The registration's version builds the consumer without changing either stored version.
-
-        The removed mismatch refusal is intentionally gone: the resolved version alone
-        decides the protocol, and both rows keep exactly what they stored.
-        """
         if configuration_version == LtiConfiguration.LTI_1P1:
             configuration = make_reusable_configuration(
                 version=LtiConfiguration.LTI_1P1,

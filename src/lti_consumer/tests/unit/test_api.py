@@ -79,9 +79,10 @@ class Lti1P3TestCase(TestBaseWithPatch):
         self.other_location = UsageKey.from_string("block-v1:course+101+2024+type@lti_consumer+block@test")
 
     def make_selected_registration(self, **kwargs):
-        """Create one saved registration and make this test block select it."""
         # Declarative AGS would create a line item while the consumer is built; tests that
         # assert a select-only read keep that legitimate service write out of the way.
+        """One saved registration, selected by this test's block.
+        """
         values = {
             'lti_1p3_launch_url': 'http://tool.example/launch',
             'lti_1p3_oidc_url': 'http://tool.example/oidc',
@@ -93,13 +94,11 @@ class Lti1P3TestCase(TestBaseWithPatch):
         return configuration
 
     def make_placement_row(self, **kwargs):
-        """Create the placement service row this test block is addressed by."""
         values = {'location': self.location, 'version': LtiConfiguration.LTI_1P3}
         values.update(kwargs)
         return LtiConfiguration.objects.create(**values)
 
     def resolved_external(self, external_config_id='test-app:test-slug', version=LtiConfiguration.LTI_1P3):
-        """Return the resolution an external placement reports: no registration, authored inputs."""
         return ResolvedPlacement(
             configuration=None,
             version=version,
@@ -110,17 +109,11 @@ class Lti1P3TestCase(TestBaseWithPatch):
 
 
 class TestPlacementConfigurationReads(Lti1P3TestCase):
-    """
-    J10: a runtime read returns the existing service row, never provisioning one.
-
-    The row, its derived foreign key and its registration are the publishing path's
-    output. A launch, callback, preview or presentation read only consumes them, and a
-    placement without a row fails with its own typed error instead of being reported as
-    an unresolved selection.
+    """Publishing owns the row and its binding; a launch, callback, preview or presentation read only
+    consumes them.
     """
 
     def test_a_missing_row_is_its_own_typed_error_and_is_not_created(self):
-        """A placement with no service row reports a provisioning failure, not a reselect."""
         with self.assertRaises(MissingServiceRow) as raised:
             config_id_for_block(self.xblock)
 
@@ -141,7 +134,6 @@ class TestPlacementConfigurationReads(Lti1P3TestCase):
         self.assertEqual(LtiConfiguration.objects.count(), 1)
 
     def test_the_row_is_read_with_selects_only(self):
-        """Reading a placement's config ID issues no write and changes no row."""
         placement = self.make_placement_row()
         rows_before = LtiConfiguration.objects.count()
 
@@ -157,7 +149,6 @@ class TestPlacementConfigurationReads(Lti1P3TestCase):
         self.assertIsNone(placement.reusable_configuration)
 
     def test_a_placement_is_addressed_by_config_id_without_creating_one(self):
-        """A callback-addressed read returns an existing row and reports a missing one."""
         placement = self.make_placement_row()
 
         self.assertEqual(get_placement_configuration_by_config_id(placement.config_id), placement)
@@ -170,7 +161,6 @@ class TestPlacementConfigurationReads(Lti1P3TestCase):
         self.assertEqual(LtiConfiguration.objects.count(), 1)
 
     def test_the_published_branch_is_the_only_one_a_callback_resolves(self):
-        """A callback-addressed read resolves the published block's selection."""
         selected = self.make_selected_registration()
         rival = make_reusable_configuration(name='Row binding that is not the selection')
         placement = self.make_placement_row(reusable_configuration=rival)
@@ -183,7 +173,6 @@ class TestPlacementConfigurationReads(Lti1P3TestCase):
         load.assert_called_once_with(self.location)
 
     def test_a_standalone_row_has_no_published_branch(self):
-        """A location-less service row fails typed before any modulestore work."""
         placement = LtiConfiguration.objects.create(
             version=LtiConfiguration.LTI_1P1,
             config_store=LtiConfiguration.CONFIG_ON_DB,
@@ -200,7 +189,6 @@ class TestPlacementConfigurationReads(Lti1P3TestCase):
         self.assertFalse(ReusableLtiConfiguration.objects.exists())
 
     def test_a_missing_published_block_is_typed_and_does_not_fall_back(self):
-        """A deleted or unpublished block leaves the callback with no placement."""
         self.make_selected_registration()
         placement = self.make_placement_row()
 
@@ -209,7 +197,6 @@ class TestPlacementConfigurationReads(Lti1P3TestCase):
                 resolve_published_placement(placement.config_id)
 
     def test_an_external_placement_is_read_as_its_own_mode_without_a_registration(self):
-        """An external placement keeps its own mode and reads no registration."""
         self.xblock.config_type = 'external'
         self.xblock.external_config = 'test-app:test-slug'
         placement = self.make_placement_row(
@@ -226,7 +213,6 @@ class TestPlacementConfigurationReads(Lti1P3TestCase):
         self.assertFalse(ReusableLtiConfiguration.objects.exists())
 
     def test_a_read_never_repairs_the_derived_binding_or_the_retained_table(self):
-        """A stale row binding is not repaired, and the retained passport table stays untouched."""
         selected = self.make_selected_registration()
         placement = self.make_placement_row()
         self.assertIsNone(placement.reusable_configuration)
@@ -241,16 +227,11 @@ class TestPlacementConfigurationReads(Lti1P3TestCase):
 
 
 class TestConsumerForBlock(Lti1P3TestCase):
-    """
-    The caller's branch decides which registration supplies identity and settings.
-
-    The block's ``reusable_configuration_id`` and ``placement_overrides`` are the only
-    selection and override source; the row's derived foreign key, the retained passport
-    table and the block's legacy key material are not read.
+    """Only the block's own selection and overrides count; the derived key, the retained passport table
+    and legacy block fields are not read.
     """
 
     def test_the_selected_registration_supplies_identity_and_launch_settings(self):
-        """A launch builds its consumer from the registration the content selects."""
         configuration = self.make_selected_registration(
             lti_1p3_client_id='selected-client-id',
             lti_1p3_deployment_id='deployment-3',
@@ -266,7 +247,6 @@ class TestConsumerForBlock(Lti1P3TestCase):
         self.assertEqual(consumer.client_id, configuration.lti_1p3_client_id)
 
     def test_a_competing_foreign_key_is_not_an_identity_source(self):
-        """A row bound to another registration does not change what the launch serves."""
         selected = self.make_selected_registration(lti_1p3_client_id='selected-client-id')
         rival = make_reusable_configuration(lti_1p3_client_id='rival-client-id')
         self.make_placement_row(reusable_configuration=rival)
@@ -278,7 +258,6 @@ class TestConsumerForBlock(Lti1P3TestCase):
         self.assertEqual(selected.lti_1p3_client_id, consumer.client_id)
 
     def test_a_runtime_launch_performs_no_writes(self):
-        """Building a launch consumer never creates or repairs a row, binding or index."""
         self.make_selected_registration()
         placement = self.make_placement_row()
         rows_before = LtiConfiguration.objects.count()
@@ -295,7 +274,6 @@ class TestConsumerForBlock(Lti1P3TestCase):
         self.assertIsNone(placement.reusable_configuration)
 
     def test_a_missing_service_row_denies_the_launch_before_reading_a_registration(self):
-        """A provisioning failure is reported as itself, not as a reselect."""
         self.make_selected_registration()
 
         with self.assertRaises(MissingServiceRow):
@@ -303,7 +281,6 @@ class TestConsumerForBlock(Lti1P3TestCase):
         self.assertFalse(LtiConfiguration.objects.exists())
 
     def test_an_unbound_block_is_a_selection_error(self):
-        """No selection is unbound; the retained passport table and block fields are no substitute."""
         self.make_placement_row()
         self.xblock.lti_1p3_passport_id = str(make_reusable_configuration().passport_id)
 
@@ -311,7 +288,6 @@ class TestConsumerForBlock(Lti1P3TestCase):
             get_lti_consumer_for_block(self.xblock)
 
     def test_an_inactive_registration_is_a_registration_error(self):
-        """An inactive registration is its own failure, not a missing selection."""
         self.make_selected_registration(is_active=False)
         self.make_placement_row()
 
@@ -321,7 +297,6 @@ class TestConsumerForBlock(Lti1P3TestCase):
         self.assertIs(raised.exception.reason, ResolutionReason.INACTIVE)
 
     def test_an_incomplete_registration_is_a_registration_error(self):
-        """A registration missing its tool key source cannot serve a launch."""
         self.make_selected_registration(lti_1p3_tool_public_key='', lti_1p3_tool_keyset_url='')
         self.make_placement_row()
 
@@ -331,7 +306,6 @@ class TestConsumerForBlock(Lti1P3TestCase):
         self.assertIs(raised.exception.reason, ResolutionReason.INCOMPLETE)
 
     def test_an_unusable_version_is_its_own_failure(self):
-        """A registration with no usable version is neither unbound nor incomplete."""
         self.make_selected_registration(version=None, generate_keys=False)
         self.make_placement_row()
 
@@ -339,7 +313,6 @@ class TestConsumerForBlock(Lti1P3TestCase):
             get_lti_consumer_for_block(self.xblock)
 
     def test_an_ineligible_registration_is_not_reported_as_unbound(self):
-        """A registration whose Creation Context does not cover the course is ineligible."""
         self.make_selected_registration(context_type='course', context_key='course-v1:Other+Course+Run')
         self.make_placement_row()
 
@@ -349,7 +322,6 @@ class TestConsumerForBlock(Lti1P3TestCase):
         self.assertIs(raised.exception.reason, ResolutionReason.INELIGIBLE)
 
     def test_a_reusable_1p1_launch_reads_registration_credentials(self):
-        """1.1 tool key, secret and launch URL come from the registration, not the block or row."""
         configuration = make_reusable_configuration(
             version=ReusableLtiConfiguration.LTI_1P1,
             generate_keys=False,
@@ -372,7 +344,6 @@ class TestConsumerForBlock(Lti1P3TestCase):
         self.assertEqual(consumer.oauth_secret, 'registration-secret')
 
     def test_a_falsy_override_is_an_override_not_inheritance(self):
-        """J12: a present empty launch URL masks the registration default instead of inheriting it."""
         configuration = make_reusable_configuration(
             version=ReusableLtiConfiguration.LTI_1P1,
             generate_keys=False,
@@ -390,7 +361,6 @@ class TestConsumerForBlock(Lti1P3TestCase):
         self.assertIs(raised.exception.reason, ResolutionReason.INCOMPLETE)
 
     def test_an_external_placement_keeps_its_own_identity(self):
-        """External mode builds from the provider and reads no registration."""
         self.xblock.config_type = 'external'
         self.xblock.external_config = 'test-app:test-slug'
         self.make_placement_row(
@@ -418,10 +388,10 @@ class TestConsumerForBlock(Lti1P3TestCase):
 
 
 class TestGetLtiConsumerByConfigId(Lti1P3TestCase):
-    """A placement-addressed callback builds the consumer for the published branch only."""
 
+    """A placement-addressed callback builds the consumer from the published content.
+    """
     def test_the_published_selection_supplies_the_consumer(self):
-        """The callback's consumer comes from the published content, not the row binding."""
         selected = self.make_selected_registration(lti_1p3_client_id='selected-client-id')
         rival = make_reusable_configuration(lti_1p3_client_id='rival-client-id')
         placement = self.make_placement_row(reusable_configuration=rival)
@@ -433,13 +403,11 @@ class TestGetLtiConsumerByConfigId(Lti1P3TestCase):
         self.assertNotEqual(consumer.client_id, rival.lti_1p3_client_id)
 
     def test_a_missing_row_is_a_provisioning_error(self):
-        """An unknown placement has no consumer and no row is created."""
         with self.assertRaises(MissingServiceRow):
             get_lti_consumer(_test_config_id)
         self.assertFalse(LtiConfiguration.objects.exists())
 
     def test_a_missing_published_block_denies_the_callback(self):
-        """A placement with no published version fails closed."""
         self.make_selected_registration()
         placement = self.make_placement_row()
 
@@ -448,7 +416,6 @@ class TestGetLtiConsumerByConfigId(Lti1P3TestCase):
                 get_lti_consumer(placement.config_id)
 
     def test_a_callback_consumer_for_an_external_placement_uses_the_provider(self):
-        """External mode is preserved on the callback path and reads no registration."""
         self.xblock.config_type = 'external'
         self.xblock.external_config = 'test-app:test-slug'
         placement = self.make_placement_row(
@@ -474,7 +441,6 @@ class TestGetLtiConsumerByConfigId(Lti1P3TestCase):
         self.assertFalse(ReusableLtiConfiguration.objects.exists())
 
     def test_a_callback_read_performs_no_writes(self):
-        """The callback read issues selects only and leaves the derived binding unset."""
         self.make_selected_registration()
         placement = self.make_placement_row()
         rows_before = LtiConfiguration.objects.count()
@@ -668,12 +634,8 @@ class TestValidateLti1p3LaunchData(TestCase):
 
 
 class TestGetLti1p3LaunchInfo(Lti1P3TestCase):
-    """
-    Unit tests for get_lti1p3_launch_info API method.
-
-    The setup URLs and identity come from the caller branch's resolved registration; the
-    row's derived foreign key is not an identity source. The consumer build is stubbed so
-    the test states the identity rule without creating Advantage service state.
+    """The stored row's derived key is not an identity source, and the consumer build is stubbed so no
+    Advantage state is created.
     """
     def setUp(self):
         self.maxDiff = 30000
@@ -699,7 +661,6 @@ class TestGetLti1p3LaunchInfo(Lti1P3TestCase):
         )
 
     def test_launch_info_uses_the_resolved_registration_identity(self):
-        """Client ID, keyset and token URLs come from the resolved registration."""
         configuration = self.make_selected_registration(
             lti_1p3_client_id='reusable-client-id',
             lti_1p3_deployment_id='deployment-7',
@@ -718,7 +679,6 @@ class TestGetLti1p3LaunchInfo(Lti1P3TestCase):
         self.assertIsNotNone(placement.config_id)
 
     def test_launch_info_for_a_placement_without_a_location(self):
-        """An unplaced service row still reports the resolved registration's setup URLs."""
         configuration = self.make_selected_registration(
             lti_1p3_client_id='reusable-client-id',
         )
@@ -737,7 +697,6 @@ class TestGetLti1p3LaunchInfo(Lti1P3TestCase):
         self.assertIn(str(configuration.passport_id), launch_info['keyset_url'])
 
     def test_launch_info_defaults_the_deployment_id_to_one(self):
-        """A registration with no stored deployment ID keeps the historical value."""
         self.make_selected_registration(lti_1p3_deployment_id='')
         self.make_placement_row(config_id=_test_config_id)
 
@@ -750,7 +709,6 @@ class TestGetLti1p3LaunchInfo(Lti1P3TestCase):
 
     @patch('lti_consumer.resolver.compat.load_published_xblock')
     def test_launch_info_without_resolved_resolves_the_published_placement(self, load_published):
-        """The one-argument call resolves the published placement."""
         configuration = self.make_selected_registration(lti_1p3_client_id='reusable-client-id')
         self.make_placement_row(config_id=_test_config_id)
         load_published.return_value = self.xblock
@@ -762,7 +720,6 @@ class TestGetLti1p3LaunchInfo(Lti1P3TestCase):
         self.assertIn(str(configuration.passport_id), launch_info['keyset_url'])
 
     def test_launch_info_never_reads_the_derived_foreign_key(self):
-        """A row bound to another registration does not change the reported identity."""
         selected = self.make_selected_registration(lti_1p3_client_id='selected-client-id')
         rival = make_reusable_configuration(lti_1p3_client_id='rival-client-id')
         self.make_placement_row(config_id=_test_config_id, reusable_configuration=rival)
@@ -777,7 +734,6 @@ class TestGetLti1p3LaunchInfo(Lti1P3TestCase):
         self.assertIn(str(selected.passport_id), launch_info['keyset_url'])
 
     def test_launch_info_reports_deep_linking_content(self):
-        """Deep Linking setup URLs and saved content come from the placement row."""
         self.make_selected_registration()
         lti_config = self.make_placement_row(config_id=_test_config_id)
         LtiDlContentItem.objects.create(
@@ -800,7 +756,6 @@ class TestGetLti1p3LaunchInfo(Lti1P3TestCase):
 
     @patch('lti_consumer.models.get_external_config_from_filter')
     def test_launch_info_for_an_external_configuration(self, filter_mock):
-        """An external placement keeps the provider's identity and setup URLs."""
         external_id = 'test-app:test-slug'
         external_config = {'lti_1p3_client_id': 'test-client-id', 'lti_1p3_deployment_id': '12'}
         filter_mock.return_value = external_config
@@ -835,7 +790,6 @@ class TestGetLti1p3LaunchInfo(Lti1P3TestCase):
         filter_mock.assert_called_once_with({}, external_id)
 
     def test_launch_info_reports_a_missing_service_row(self):
-        """A placement with no row reports the provisioning failure, not a reselect."""
         self.make_selected_registration()
         resolved = resolve(self.xblock)
 
@@ -845,8 +799,7 @@ class TestGetLti1p3LaunchInfo(Lti1P3TestCase):
 
 
 class TestGetLti1p3LaunchUrl(Lti1P3TestCase):
-    """
-    Unit tests for get_lti_1p3_launch_start_url API method.
+    """The OIDC start URL for a placement launch.
     """
     def setUp(self):
         """
@@ -895,9 +848,6 @@ class TestGetLti1p3LaunchUrl(Lti1P3TestCase):
         self.assertEqual(launch_data.deep_linking_content_item_id, None)
 
     def test_a_callback_resolves_the_published_branch(self):
-        """
-        Without a caller-branch resolution the launch resolves the published placement.
-        """
         launch_data = self._get_lti_1p3_launch_data()
         resolved = resolve(self.xblock)
 
@@ -913,7 +863,6 @@ class TestGetLti1p3LaunchUrl(Lti1P3TestCase):
     @patch('lti_consumer.models.get_external_config_from_filter')
     @patch('lti_consumer.models.external_multiple_launch_urls_enabled', return_value=False)
     def test_an_external_launch_start_url_uses_the_provider_oidc_url(self, _multiple_urls, filter_mock):
-        """The external mode keeps the provider's OIDC URL for the preflight."""
         private_key = RSA.generate(1024)
         filter_mock.return_value = {
             'version': LtiConfiguration.LTI_1P3,
@@ -940,9 +889,6 @@ class TestGetLti1p3LaunchUrl(Lti1P3TestCase):
         self.assertNotIn('tool.example', launch_url)
 
     def test_unbound_placement_cannot_start_a_launch(self):
-        """
-        Check that a placement with no selection cannot start the OIDC preflight.
-        """
         self.xblock.reusable_configuration_id = ''
 
         with self.assertRaises(UnboundSelection):
@@ -961,9 +907,6 @@ class TestGetLti1p3LaunchUrl(Lti1P3TestCase):
         self.assertIs(raised.exception.reason, ResolutionReason.INACTIVE)
 
     def test_unassigned_version_cannot_start_a_launch(self):
-        """
-        Check that a registration without a usable version refuses the OIDC preflight.
-        """
         self.configuration.version = None
         self.configuration.save()
 
@@ -971,9 +914,6 @@ class TestGetLti1p3LaunchUrl(Lti1P3TestCase):
             get_lti_1p3_launch_start_url(self._get_lti_1p3_launch_data(), resolved=resolve(self.xblock))
 
     def test_get_deep_linking_content_item_launch_url(self):
-        """
-        Check if the correct launch url is retrieved for a deep linking content item launch.
-        """
         launch_data = self._get_lti_1p3_launch_data()
         resolved = resolve(self.xblock)
 
@@ -990,8 +930,7 @@ class TestGetLti1p3LaunchUrl(Lti1P3TestCase):
 
 
 class TestGetLti1p3ContentUrl(Lti1P3TestCase):
-    """
-    Unit tests for get_lti_1p3_content_url API method.
+    """Which URL a launch presents, given the stored Deep Linking content.
     """
     def setUp(self):
         """
