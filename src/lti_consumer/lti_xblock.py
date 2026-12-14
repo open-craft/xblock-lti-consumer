@@ -56,11 +56,13 @@ import re
 import urllib.parse
 from collections import namedtuple
 from copy import deepcopy
+from dataclasses import replace
 from importlib import import_module
 
 import bleach
 from django.conf import settings
 from django.utils import timezone
+from opaque_keys.edx.keys import CourseKey
 from web_fragments.fragment import Fragment
 from webob import Response
 from xblock.core import List, Scope, String, XBlock
@@ -74,9 +76,10 @@ except ModuleNotFoundError:  # For backward compatibility with releases older th
     from xblockutils.resources import ResourceLoader
     from xblockutils.studio_editable import StudioEditableXBlockMixin
 
+from . import published_branch
 from .data import Lti1p3LaunchData
-from .exceptions import LtiError, ReusableConfigurationUnavailable
-from .fields import declared_field, read_authored
+from .exceptions import LtiError, PlacementResolutionError, ReusableConfigurationUnavailable
+from .fields import ResolvedGradingSwitch, ResolvedGradingWeight, declared_field, read_authored
 from .filters import get_external_config_from_filter
 from .lti_1p1.consumer import LTI_PARAMETERS, LtiConsumer1p1, parse_result_json
 from .lti_1p1.oauth import log_authorization_header
@@ -182,6 +185,50 @@ def launch_error_response(error_msg, status_code):
     )
     return Response(template, status=status_code, content_type='text/html')
 
+
+# Legacy author-editable fields a reusable placement's registration owns. The resolver takes
+# them from the registration defaults plus the placement's explicit overrides, so the block's
+# copies change nothing at launch. They stay readable for the cutover and for external
+# placements.
+REGISTRATION_OWNED_FIELDS = (
+    # LTI version and the LTI 1.3 connection settings the registration carries.
+    'lti_version',
+    'lti_1p3_launch_url', 'lti_1p3_redirect_uris', 'lti_1p3_oidc_url',
+    'lti_1p3_tool_key_mode', 'lti_1p3_tool_keyset_url', 'lti_1p3_tool_public_key',
+    'lti_1p3_enable_nrps',
+    'lti_advantage_deep_linking_enabled', 'lti_advantage_deep_linking_launch_url',
+    'lti_advantage_ags_mode',
+    # The 1.1 launch URL and the allowlisted presentation and grading fields, which a
+    # placement authors as placement_overrides.
+    'launch_url',
+    'custom_parameters', 'launch_target', 'button_text', 'inline_height', 'modal_height',
+    'modal_width', 'has_score', 'weight', 'hide_launch', 'accept_grades_past_due',
+    'enable_processors',
+    # The registration's PII sharing selections.
+    'ask_to_send_username', 'ask_to_send_full_name', 'ask_to_send_email',
+)
+
+PLACEMENT_PRESENTATION_FIELDS = (
+    'display_name',
+    'launch_target',
+    'hide_launch',
+    'has_score',
+    'weight',
+    'button_text',
+    'inline_height',
+    'modal_height',
+    'modal_width',
+    'accept_grades_past_due',
+)
+
+_MAX_SCORE_NOT_GIVEN = object()
+
+_BranchSnapshot = namedtuple('_BranchSnapshot', ['placement', 'resolved', 'consumer', 'serves_published'])
+
+LTI_1P3_LAUNCH_UNAVAILABLE = (
+    "An LTI 1.3 launch can only start from the published version of this component. "
+    "Publish this component, then launch it from the LMS."
+)
 
 _OVERRIDE_VALUE_TYPES = (
     (Boolean, 'a boolean'),
@@ -623,13 +670,13 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         default=80,
         scope=Scope.settings
     )
-    has_score = Boolean(
+    has_score = ResolvedGradingSwitch(
         display_name=_("This activity is graded"),
         help=_("Enable this if the tool sends a numeric score back to Open edX."),
         default=False,
         scope=Scope.settings
     )
-    weight = Float(
+    weight = ResolvedGradingWeight(
         display_name=_("Grade Weight"),
         help=_(
             "Enter the maximum number of points for this component."
@@ -818,11 +865,15 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
 
         return {}
 
-    def get_parameter_processors(self):
+    def get_parameter_processors(self, enable_processors=None):
+        """Read the parameter processor functions from the settings and return their functions.
+
+        enable_processors is the caller branch's resolved setting when the caller already resolved
+        it. Without it the block's own field decides, as before.
         """
-        Read the parameter processor functions from the settings and return their functions.
-        """
-        if not self.enable_processors:
+        if enable_processors is None:
+            enable_processors = self.enable_processors
+        if not enable_processors:
             return
 
         try:
@@ -834,28 +885,70 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             log.exception('Something went wrong in reading the LTI XBlock configuration.')
             raise
 
-    def get_pii_sharing_enabled(self):
+    def get_pii_sharing_enabled(self, resolved=None):
+        """Return whether this XBlock may display its PII fields and transmit learner PII.
+
+        A reusable placement reads the course flag directly, with no configuration service: its
+        privacy selections belong to the registration, so they inherit no legacy grandfathering
+        and cannot enable sharing for a course. Outside a course, or with no usable selection, it
+        shares nothing. An external placement keeps the historical service gate, whose absence
+        allows sharing as before.
+
+        resolved is the caller branch's resolution when the caller already has one.
         """
-        Returns whether PII can be transmitted via this XBlock. This controls both whether the PII sharing XBlock
-        fields ask_to_send_username, ask_to_send_full_name, and ask_to_send_email are displayed in Studio and whether
-        these data are shared in LTI launches, regardless of the values of the settings on the XBlock.
-        """
+        if self.config_type != 'external' and str(self.reusable_configuration_id or '').strip():
+            context_key = self.scope_ids.usage_id.context_key
+            if not isinstance(context_key, CourseKey):
+                return False
+            # pylint: disable=import-outside-toplevel
+            from lti_consumer.api import get_lti_pii_sharing_state_for_course
+            return get_lti_pii_sharing_state_for_course(context_key)
+
         config_service = self.runtime.service(self, 'lti-configuration')
         if config_service:
-            is_already_sharing_learner_info = (
-                self.ask_to_send_username or
-                self.ask_to_send_full_name or
-                self.ask_to_send_email
-            )
             return config_service.configuration.lti_access_to_learners_editable(
                 self.scope_ids.usage_id.context_key,
-                is_already_sharing_learner_info,
+                any(self._get_pii_sharing_selections(resolved)),
             )
 
-        # TODO: The LTI configuration service is currently only available from the studio_view. This means that
-        #       the CourseAllowPIISharingInLTIFlag does not control PII sharing in the author_view or student_view,
-        #       because the service is not defined in those contexts.
         return True
+
+    def _get_pii_sharing_selections(self, resolved=None):
+        """Return this branch's (username, full name, email) sharing selections as booleans.
+
+        A reusable placement reads its registration; an external placement, the only mode that
+        authors them, reads the block's fields. No resolution means no sharing, so an unusable
+        selection never unlocks the course gate.
+        """
+        if resolved is not None:
+            external = resolved.external
+        else:
+            external = self.config_type == 'external'
+
+        if external:
+            return tuple(
+                bool(getattr(self, block_field))
+                for block_field, _ in published_branch.PII_SHARING_SELECTIONS
+            )
+
+        if resolved is None:
+            return (False, False, False)
+
+        configuration = resolved.configuration
+        return tuple(
+            bool(getattr(configuration, config_field))
+            for _, config_field in published_branch.PII_SHARING_SELECTIONS
+        )
+
+    def _selects_a_registration(self):
+        """Return whether this placement takes its settings from a selected registration.
+
+        An external placement authors its own settings, and a block with no selection yet is not
+        reusable content: its fields stay visible until the Studio picker names a registration.
+        """
+        if self.config_type == 'external':
+            return False
+        return bool(str(self.reusable_configuration_id or '').strip())
 
     @property
     def editable_fields(self):
@@ -875,7 +968,8 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         field.
 
         Fields that are potentially filtered out include "config_type", "external_config", "ask_to_send_username",
-        "ask_to_send_full_name", and "ask_to_send_email".
+        "ask_to_send_full_name", and "ask_to_send_email". A reusable placement also hides the fields its
+        registration owns, since editing the block's copies changes nothing.
         """
         editable_fields = self.editable_field_names
         noneditable_fields = []
@@ -902,6 +996,12 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
                 'ask_to_send_email',
                 'description',
             ])
+
+        if self._selects_a_registration():
+            # These come from the registration, so the block's own copies would invite edits
+            # that change nothing. Selecting a registration and authoring its overrides is a
+            # later Studio surface.
+            noneditable_fields.extend(REGISTRATION_OWNED_FIELDS)
 
         editable_fields = tuple(
             field
@@ -1166,23 +1266,16 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         """
         return self.runtime.handler_url(self, "result_service_handler", thirdparty=True).rstrip('/?')
 
-    @property
-    def prefixed_custom_parameters(self):
-        """
-        Apply prefix to configured custom LTI parameters
+    def _get_prefixed_custom_parameters(self, custom_parameters, display_name):
+        """Return the LTI 1.1 custom parameters one custom-parameter list describes.
 
-        LTI provides a list of default parameters that might be passed as
-        part of the POST data. These parameters should not be prefixed.
-        Likewise, The creator of an LTI link can add custom key/value parameters
-        to a launch which are to be included with the launch of the LTI link.
-        In this case, we will automatically add `custom_` prefix before this parameters.
-        See http://www.imsglobal.org/LTI/v1p1p1/ltiIMGv1p1p1.html#_Toc316828520
+        custom_parameters and display_name are the effective values of the caller's branch.
         """
 
         # parsing custom parameters to dict
-        custom_parameters = {}
-        if isinstance(self.custom_parameters, list):
-            for custom_parameter in self.custom_parameters:
+        prefixed_parameters = {}
+        if isinstance(custom_parameters, list):
+            for custom_parameter in custom_parameters:
                 try:
                     param_name, param_value = [p.strip() for p in custom_parameter.split('=', 1)]
                 except ValueError as err:
@@ -1199,20 +1292,36 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
                 if CUSTOM_PARAMETER_TEMPLATE_REGEX.match(param_value):
                     param_value = resolve_custom_parameter_template(self, param_value)
 
-                custom_parameters[param_name] = param_value
+                prefixed_parameters[param_name] = param_value
 
-        custom_parameters['custom_component_display_name'] = str(self.display_name)
+        prefixed_parameters['custom_component_display_name'] = str(display_name)
 
         if getattr(self, 'due', None):
-            custom_parameters.update({
+            prefixed_parameters.update({
                 'custom_component_due_date': self.due.strftime('%Y-%m-%d %H:%M:%S')
             })
             if self.graceperiod:
-                custom_parameters.update({
+                prefixed_parameters.update({
                     'custom_component_graceperiod': str(self.graceperiod.total_seconds())
                 })
 
-        return custom_parameters
+        return prefixed_parameters
+
+    @property
+    def prefixed_custom_parameters(self):
+        """
+        Apply prefix to configured custom LTI parameters
+
+        LTI provides a list of default parameters that might be passed as
+        part of the POST data. These parameters should not be prefixed.
+        Likewise, The creator of an LTI link can add custom key/value parameters
+        to a launch which are to be included with the launch of the LTI link.
+        In this case, we will automatically add `custom_` prefix before this parameters.
+        See http://www.imsglobal.org/LTI/v1p1p1/ltiIMGv1p1p1.html#_Toc316828520
+
+        Reads the block's own fields; a launch passes its resolved settings here.
+        """
+        return self._get_prefixed_custom_parameters(self.custom_parameters, self.display_name)
 
     def is_past_due(self):
         """
@@ -1244,41 +1353,98 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         # Runtime import since this will only run in the
         # Open edX LMS/Studio environments.
         # pylint: disable=import-outside-toplevel
-        from lti_consumer.api import config_id_for_block, get_lti_consumer
+        from lti_consumer.api import get_lti_consumer_for_block
 
-        return get_lti_consumer(config_id_for_block(self))
+        return get_lti_consumer_for_block(self)
+
+    def _with_effective_version(self, resolved, context=None):
+        """Return the resolution carrying the version this block's branch serves.
+
+        A reusable placement's version is already on the resolution. An external placement takes
+        the version its authored provider supplies, falling back to the block's own authored
+        lti_version, so the reported version and the built tool agree. context is the provider
+        filter context; a runtime read omits it, matching the consumer build.
+        """
+        if not resolved.external:
+            return resolved
+        # Runtime import, as for every model read in this module.
+        # pylint: disable=import-outside-toplevel
+        from lti_consumer.models import authored_external_version
+
+        return replace(
+            resolved,
+            version=authored_external_version(
+                resolved.external_config_id,
+                resolved.version,
+                context=context,
+            ),
+        )
 
     def get_resolved_lti_version(self):
-        """
-        Return the effective LTI version for this block.
+        """Return the LTI version this block's branch resolves, or None when it resolves none.
 
-        When `config_type` is `"external"`, the version is determined
-        by the external re-usable config's `version` key, not by the
-        block's own `lti_version` field.  Falls back to `self.lti_version`
-        for non-external configs or when external config has no version.
-
-        If the external config lookup raises (e.g. filter service
-        unavailable), the exception is logged and the block's own
-        `lti_version` is returned as a safe fallback.
+        A reusable placement takes it from its registration, an external one from its provider
+        with the block's authored lti_version as the fallback. The provider is read in this
+        block's course context, which is what the authoring surface has always used. A block
+        that selects nothing gets None rather than an invented version.
         """
-        if self.config_type != "external":
-            return self.lti_version
+        # pylint: disable=import-outside-toplevel
+        from lti_consumer.resolver import resolve
 
         try:
-            config = get_external_config_from_filter(
-                {"course_key": self.scope_ids.usage_id.context_key},
-                self.external_config,
-            )
-        except Exception:  # pylint: disable=broad-except
-            log.exception(
-                "Failed to resolve external config version for config_id=%s; "
-                "falling back to block-level lti_version=%s",
-                self.external_config,
-                self.lti_version,
-            )
-            return self.lti_version
+            resolved = resolve(self)
+        except PlacementResolutionError:
+            return None
 
-        return config.get("version") or self.lti_version
+        return self._with_effective_version(
+            resolved,
+            context={"course_key": self.scope_ids.usage_id.context_key},
+        ).version
+
+    def _get_branch_snapshot(self, expected_version=None, block=None):
+        """Return this action's single branch snapshot, or None for another version.
+
+        One action resolves its branch once, so the version, the allowlisted settings and the
+        built tool of one request describe the same selection even if it changes concurrently.
+        expected_version gates a version-specific action before a consumer is built, and an
+        external placement's version is its authored provider's, never the row's. The service row
+        is read only after that gate. Resolution failures still raise.
+
+        block is the branch to resolve when the caller must answer from another one: a tool
+        service callback answers from published content. It defaults to this block, so render,
+        preview and launch paths keep resolving their own branch.
+        """
+        # pylint: disable=import-outside-toplevel
+        from lti_consumer.api import get_placement_configuration
+        from lti_consumer.resolver import resolve
+
+        block = self if block is None else block
+        resolved = self._with_effective_version(resolve(block))
+        if expected_version is not None and resolved.version != expected_version:
+            return None
+        placement = get_placement_configuration(self)
+        serves_published = (
+            resolved.version != 'lti_1p3' or published_branch.serves_published(self, resolved)
+        )
+        return _BranchSnapshot(
+            placement=placement,
+            resolved=resolved,
+            consumer=placement.get_lti_consumer(resolved, seed_declarative_line_item=serves_published),
+            serves_published=serves_published,
+        )
+
+    def _get_effective_setting(self, resolved, name):
+        """Return the effective value of one allowlisted setting for this branch.
+
+        A reusable placement takes the registration's value with an explicit override applied, so
+        an overridden falsy value stays an override. An external placement reads its own block
+        field.
+        """
+        if resolved.external:
+            # Read storage, not the live field: the live field resolves grading again for a
+            # caller that already resolved this branch.
+            return read_authored(self, name)
+        return resolved.settings[name]
 
     @XBlock.json_handler
     def resolve_external_config_version(self, data, suffix=''):  # pylint: disable=unused-argument
@@ -1336,11 +1502,11 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
 
         return user_data
 
-    def _add_author_view(self, context, loader, fragment):
-        """
-        Adds the "author view" content to the given fragment.
+    def _add_author_view(self, context, loader, fragment, snapshot=None):
+        """Adds the "author view" content to the given fragment.
 
-        Assumes that the CSS/JS will be added by the caller.
+        Assumes that the CSS/JS will be added by the caller. snapshot is the caller's branch
+        resolution when it has one, so this render never resolves a second selection.
         """
         # Runtime import since this will only run in the
         # Open edX LMS/Studio environments.
@@ -1349,14 +1515,19 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
 
         if not context:
             context = {}
+        if snapshot is None:
+            snapshot = self._get_branch_snapshot()
 
-        # Retrieve LTI 1.3 Launch information
-        launch_data = self.get_lti_1p3_launch_data()
-        context.update(
-            get_lti_1p3_launch_info(
-                launch_data,
+        if snapshot.serves_published:
+            launch_data = self.get_lti_1p3_launch_data(snapshot.resolved, snapshot.placement.config_id)
+            context.update(
+                get_lti_1p3_launch_info(
+                    launch_data,
+                    snapshot.resolved,
+                )
             )
-        )
+        else:
+            context.update(self._get_lti_1p3_author_configuration(snapshot.resolved))
 
         # Render template
         fragment.add_content(
@@ -1366,7 +1537,49 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
                 i18n_service=self.runtime.service(self, 'i18n')
             ),
         )
+        if not snapshot.serves_published:
+            self._add_launch_unavailable_notice(loader, fragment)
         return fragment
+
+    def _get_lti_1p3_author_configuration(self, resolved):
+        """Return the registration information an author view shows without a launch.
+
+        Identity and URLs come from the registration or the external provider this content
+        authors. Nothing here prepares a preflight URL or caches launch data, so a branch that
+        may not launch still shows an author what to register in the tool.
+        """
+        # pylint: disable=import-outside-toplevel
+        from lti_consumer.models import external_config_from_selection
+        from lti_consumer.utils import (
+            get_lms_lti_access_token_link,
+            get_lms_lti_keyset_link,
+            get_lms_lti_launch_link,
+        )
+
+        if resolved.external:
+            external_config = external_config_from_selection(resolved.external_config_id)
+            config_id = resolved.external_config_id.replace(':', '/')
+            client_id = external_config.get('lti_1p3_client_id')
+            deployment_id = external_config.get('lti_1p3_deployment_id', '1')
+        else:
+            identity = resolved.configuration.get_runtime_identity()
+            config_id = resolved.configuration.passport_id
+            client_id = identity.client_id
+            deployment_id = identity.deployment_id
+
+        return {
+            'client_id': client_id,
+            'keyset_url': get_lms_lti_keyset_link(config_id),
+            'deployment_id': deployment_id,
+            'oidc_callback': get_lms_lti_launch_link(),
+            'token_url': get_lms_lti_access_token_link(config_id),
+            'deep_linking_launch_url': None,
+            'deep_linking_content_items': None,
+        }
+
+    def _add_launch_unavailable_notice(self, loader, fragment):
+        """Add the explicit notice shown when this branch may not start an LTI 1.3 launch."""
+        fragment.add_content(launch_error_fragment(loader, LTI_1P3_LAUNCH_UNAVAILABLE).content)
 
     def studio_view(self, context):
         """
@@ -1471,15 +1684,15 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         If using LTI 1.3 it displays a fragment with parameters that
         need to be set on the LTI Tool to make the integration work.
         """
-        if self.get_resolved_lti_version() == "lti_1p1":
-            return self.student_view(context)
-
         # Render template
         fragment = Fragment()
         loader = ResourceLoader(__name__)
         try:
-            self._add_author_view(context, loader, fragment)
-        except ReusableConfigurationUnavailable as exc:
+            snapshot = self._get_branch_snapshot()
+            if snapshot.resolved.version == "lti_1p1":
+                return self.student_view(context, snapshot)
+            self._add_author_view(context, loader, fragment, snapshot)
+        except (PlacementResolutionError, ReusableConfigurationUnavailable) as exc:
             return launch_error_fragment(loader, str(exc))
 
         fragment.add_css(loader.load_unicode('static/css/student.css'))
@@ -1491,7 +1704,7 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         return fragment
 
     @XBlock.supports("multi_device")
-    def student_view(self, context):
+    def student_view(self, context, snapshot=None):
         """
         XBlock student view of this component.
 
@@ -1509,14 +1722,22 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         loader = ResourceLoader(__name__)
         context = context or {}
         try:
-            context.update(self._get_context_for_template())
+            if snapshot is None:
+                snapshot = self._get_branch_snapshot()
+            if snapshot.resolved.version == "lti_1p3" and not snapshot.serves_published:
+                if settings.SERVICE_VARIANT != 'lms' and self.user_is_staff:
+                    self._add_author_view(context, loader, fragment, snapshot)
+                else:
+                    self._add_launch_unavailable_notice(loader, fragment)
+                return fragment
+            context.update(self._get_context_for_template(snapshot))
 
             # Prepend the author view for LTI1.3 when rendering student view to staff users in Studio.
             # This is needed so course staff can see the author view parameters when configuring within Libraries v2
-            if (settings.SERVICE_VARIANT != 'lms' and self.get_resolved_lti_version() == "lti_1p3" and
+            if (settings.SERVICE_VARIANT != 'lms' and snapshot.resolved.version == "lti_1p3" and
                     self.user_is_staff):
-                self._add_author_view(context, loader, fragment)
-        except ReusableConfigurationUnavailable as exc:
+                self._add_author_view(context, loader, fragment, snapshot)
+        except (PlacementResolutionError, ReusableConfigurationUnavailable) as exc:
             return launch_error_fragment(loader, str(exc))
 
         fragment.add_content(loader.render_mako_template('/templates/html/student.html', context))
@@ -1545,15 +1766,20 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         Returns:
             webob.response: HTML LTI launch form
         """
-        from lti_consumer.api import (  # pylint: disable=import-outside-toplevel
-            config_id_for_block,
-            get_launchable_configuration,
-        )
         try:
-            get_launchable_configuration(config_id_for_block(self))
-            lti_consumer = self.get_lti_consumer()
-        except ReusableConfigurationUnavailable as err:
+            snapshot = self._get_branch_snapshot(expected_version='lti_1p1')
+        except (PlacementResolutionError, ReusableConfigurationUnavailable) as err:
             return launch_error_response(str(err), 403)
+        if snapshot is None:
+            log.warning(
+                "LTI 1.1 launch denied for %s: the resolved placement does not use LTI 1.1.",
+                self.scope_ids.usage_id,
+            )
+            return launch_error_response(
+                _("This placement is not configured for LTI 1.1 launches."),
+                403,
+            )
+        lti_consumer = snapshot.consumer
 
         # Occassionally, users try to do an LTI launch while they are unauthenticated. It is not known why this occurs.
         # Sometimes, it is due to a web crawlers; other times, it is due to actual users of the platform. Regardless,
@@ -1576,13 +1802,14 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         email = None
 
         # Send PII fields only if this XBlock is configured to allow the sending PII.
-        pii_sharing_enabled = self.get_pii_sharing_enabled()
+        pii_sharing_enabled = self.get_pii_sharing_enabled(snapshot.resolved)
+        share_username, share_full_name, share_email = self._get_pii_sharing_selections(snapshot.resolved)
         if pii_sharing_enabled:
-            if self.ask_to_send_username and real_user_data['user_username']:
+            if share_username and real_user_data['user_username']:
                 username = real_user_data['user_username']
-            if self.ask_to_send_full_name and real_user_data['user_full_name']:
+            if share_full_name and real_user_data['user_full_name']:
                 full_name = real_user_data['user_full_name']
-            if self.ask_to_send_email and real_user_data['user_email']:
+            if share_email and real_user_data['user_email']:
                 email = real_user_data['user_email']
 
         lti_consumer.set_user_data(
@@ -1601,15 +1828,22 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             course.display_org_with_default if course else "",
         )
 
-        if self.has_score:
+        if self._get_effective_setting(snapshot.resolved, 'has_score'):
             lti_consumer.set_outcome_service_url(self.outcome_service_url)
 
         if real_user_data['user_language']:
             lti_consumer.set_launch_presentation_locale(real_user_data['user_language'])
 
-        lti_consumer.set_custom_parameters(self.prefixed_custom_parameters)
+        lti_consumer.set_custom_parameters(
+            self._get_prefixed_custom_parameters(
+                self._get_effective_setting(snapshot.resolved, 'custom_parameters'),
+                self._get_effective_setting(snapshot.resolved, 'display_name'),
+            )
+        )
 
-        for processor in self.get_parameter_processors():
+        for processor in self.get_parameter_processors(
+            self._get_effective_setting(snapshot.resolved, 'enable_processors')
+        ):
             try:
                 default_params = getattr(processor, 'lti_xblock_default_params', {})
                 lti_consumer.set_extra_claims(default_params)
@@ -1630,7 +1864,7 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         track_event('xblock.launch_request', event)
 
         loader = ResourceLoader(__name__)
-        context = self._get_context_for_template()
+        context = self._get_context_for_template(snapshot)
         context.update({'lti_parameters': lti_parameters})
         template = loader.render_django_template('/templates/html/lti_launch.html', context)
         return Response(template, content_type='text/html')
@@ -1648,18 +1882,52 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             Sucess: https://tools.ietf.org/html/rfc6749#section-4.4.3
             Failure: https://tools.ietf.org/html/rfc6749#section-5.2
         """
-        if self.get_resolved_lti_version() != "lti_1p3":
-            return Response(status=404)
-
         # Runtime import because this can only be run in the LMS/Studio Django
         # environments. Importing the views on the top level will cause RuntimeErorr
-        from lti_consumer.api import config_id_for_block  # pylint: disable=import-outside-toplevel
         from lti_consumer.plugin.views import access_token_endpoint  # pylint: disable=import-outside-toplevel
 
-        # Create the placement before calling the Django view, which validates the
-        # configuration and builds the consumer exactly once.
-        config_id_for_block(self)
         return access_token_endpoint(request, usage_id=str(self.scope_ids.usage_id))
+
+    def _get_outcomes_snapshot(self):
+        """Return the published branch's LTI 1.1 snapshot for this request, or None.
+
+        Basic Outcomes and the result service are public tool callbacks, so they answer from
+        published content: a tool signs with the credentials the published placement shows. A
+        preview or a draft-preferred host hands this handler a draft block, whose selection is
+        not authority, so the published branch is resolved explicitly; there is no draft
+        fallback. Both protocols share this one resolution. One resolution decides the version
+        before any consumer is built, so a concurrent selection change cannot hand a 1.3
+        registration to a 1.1 service, and a denial builds nothing.
+        """
+        # pylint: disable=import-outside-toplevel
+        from lti_consumer.resolver import load_published_block
+
+        block = self
+        if not published_branch.is_already_published(self):
+            try:
+                block = load_published_block(self.scope_ids.usage_id)
+            except PlacementResolutionError as exc:
+                log.warning("LTI outcomes request denied for %s: %s", self.scope_ids.usage_id, exc)
+                return None
+
+        try:
+            snapshot = self._get_branch_snapshot(expected_version='lti_1p1', block=block)
+        except (PlacementResolutionError, ReusableConfigurationUnavailable) as exc:
+            log.warning("LTI outcomes request denied for %s: %s", self.scope_ids.usage_id, exc)
+            return None
+        if snapshot is None:
+            log.warning(
+                "LTI outcomes request denied for %s: the resolved placement does not use LTI 1.1.",
+                self.scope_ids.usage_id,
+            )
+            return None
+        if not isinstance(snapshot.consumer, LtiConsumer1p1):
+            log.warning(
+                "LTI outcomes request denied for %s: the resolved tool is not an LTI 1.1 tool.",
+                self.scope_ids.usage_id,
+            )
+            return None
+        return snapshot
 
     @XBlock.handler
     def outcome_service_handler(self, request, suffix=''):  # pylint: disable=unused-argument
@@ -1680,10 +1948,19 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         Returns:
             webob.response: XML Outcome Service response
         """
-        outcome_service = OutcomeService(self)
+        snapshot = self._get_outcomes_snapshot()
+        if snapshot is None:
+            return Response(status=404)
+
+        outcome_service = OutcomeService(
+            self,
+            snapshot.consumer,
+            accept_grades_past_due=self._get_effective_setting(snapshot.resolved, 'accept_grades_past_due'),
+            max_score=self.max_score(snapshot.resolved),
+        )
         try:
             return Response(outcome_service.handle_request(request), content_type="application/xml")
-        except ReusableConfigurationUnavailable as exc:
+        except (PlacementResolutionError, ReusableConfigurationUnavailable) as exc:
             log.warning("LTI outcome request denied for %s: %s", self.scope_ids.usage_id, exc)
             return Response(status=404)
 
@@ -1715,17 +1992,16 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         Returns:
             webob.response:  response to this request.  See above for details.
         """
-        try:
-            lti_consumer = self.get_lti_consumer()
-        except ReusableConfigurationUnavailable as exc:
-            log.warning("LTI result request denied for %s: %s", self.scope_ids.usage_id, exc)
+        snapshot = self._get_outcomes_snapshot()
+        if snapshot is None:
             return Response(status=404)
+        lti_consumer = snapshot.consumer
         lti_consumer.set_outcome_service_url(self.outcome_service_url)
 
         if settings.DEBUG:
             log_authorization_header(request, lti_consumer.oauth_key, lti_consumer.oauth_secret)
 
-        if not self.accept_grades_past_due and self.is_past_due:
+        if not self._get_effective_setting(snapshot.resolved, 'accept_grades_past_due') and self.is_past_due():
             return Response(status=404)  # have to do 404 due to spec, but 400 is better, with error msg in body
 
         try:
@@ -1747,9 +2023,7 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             # Call the appropriate LtiConsumer1p1 method
             args = [lti_consumer, user]
             if request.method == 'PUT':
-                # Request body should be passed as an argument
-                # to result handler method on PUT
-                args.append(request.body)
+                args.extend([request.body, self.max_score(snapshot.resolved)])
             response_body = getattr(
                 self,
                 f"_result_service_{request.method.lower()}"
@@ -1798,7 +2072,7 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         self.clear_user_module_score(user)
         return lti_consumer.delete_result()
 
-    def _result_service_put(self, lti_consumer, user, result_json):
+    def _result_service_put(self, lti_consumer, user, result_json, max_score=_MAX_SCORE_NOT_GIVEN):
         """
         Helper request handler for PUT requests to LTI 2.0 result endpoint
 
@@ -1808,6 +2082,8 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             lti_consumer (lti_consumer.lti_1p1.LtiConsumer1p1):  LtiConsumer object that manages Lti1.1 interaction
             request (xblock.django.request.DjangoWebobRequest):  Request object
             real_user (django.contrib.auth.models.User):  Actual user linked to anon_id in request path suffix
+            max_score (float):  this request's already-resolved maximum; resolved here when
+                the caller does not supply one
 
         Returns:
             dict:  response to this request as dictated by the LtiConsumer
@@ -1819,20 +2095,49 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             # PUTting a JSON object with no "resultScore" field is equivalent to a DELETE.
             self.clear_user_module_score(user)
         else:
-            self.set_user_module_score(user, score, self.max_score(), comment)
+            if max_score is _MAX_SCORE_NOT_GIVEN:
+                max_score = self.max_score()
+            self.set_user_module_score(user, score, max_score, comment)
         return lti_consumer.put_result()
 
-    def max_score(self):
-        """
-        Returns the configured number of possible points for this component.
+    def max_score(self, resolved=None):
+        """Returns the configured number of possible points for this component.
+
+        A reusable placement takes its grading switch and weight from its registration with
+        explicit overrides applied, so the gradebook and the tool see the same maximum. Settings
+        only: a gradebook read never reads the placement row and never builds a consumer.
 
         Arguments:
-            None
+            resolved (ResolvedPlacement): the caller branch's resolution when the caller has one
 
         Returns:
-            float: The number of possible points for this component
+            float: The number of possible points, or None when the placement is ungraded or has no
+                authoritative grading settings
         """
-        return self.weight if self.has_score else None
+        has_score, weight = self._get_grading_settings(resolved)
+        return weight if has_score else None
+
+    def _get_grading_settings(self, resolved=None):
+        """Return the (has_score, weight) this block serves, or (None, None) when it has none.
+
+        Settings only: this never reads the service row, builds a consumer or provisions AGS. An
+        override decides on presence, not truthiness, so grading turned off or a zero weight stays
+        that way. An unusable reusable placement reports ungraded instead of falling back to the
+        block's fields. An external placement reads its own block fields from storage, because the
+        live field takes this answer and must not re-enter it.
+        """
+        # pylint: disable=import-outside-toplevel
+        from lti_consumer.resolver import resolve
+
+        if resolved is None:
+            try:
+                resolved = resolve(self)
+            except (PlacementResolutionError, ReusableConfigurationUnavailable) as exc:
+                log.info("No authoritative grading settings for %s: %s", self.scope_ids.usage_id, exc)
+                return None, None
+        if resolved.external:
+            return read_authored(self, 'has_score'), read_authored(self, 'weight')
+        return resolved.settings['has_score'], resolved.settings['weight']
 
     def clear_user_module_score(self, user):
         """
@@ -1879,31 +2184,43 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         self.module_score = scaled_score
         self.score_comment = comment
 
-    def _get_lti_launch_url(self, consumer) -> str:
-        """
-        Return the LTI launch URL.
-        """
-        launch_url = str(self.launch_url)
+    def _get_lti_launch_url(self, consumer, version=None) -> str:
+        """Return the LTI 1.1 launch URL the resolved registration and its overrides describe.
 
-        # The lti_launch_url property only exists on the LtiConsumer1p1. The LtiConsumer1p3 does not have an
-        # attribute with this name, so ensure that we're accessing it on the appropriate consumer class.
-        if consumer and self.config_type in ("database", "external") and self.get_resolved_lti_version() == "lti_1p1":
-            launch_url = consumer.lti_launch_url
-
-        return launch_url
-
-    def get_lti_1p3_custom_parameters(self):
+        The block's launch_url field is not a source. lti_launch_url exists only on LtiConsumer1p1,
+        so it is read on that consumer only. version is the caller's snapshot version when it has
+        one.
         """
-        Parses XBlock custom_parameters field values to use on LTI 1.3 launch data.
+        if version is None:
+            version = self.get_resolved_lti_version()
+        if consumer and version == "lti_1p1":
+            return consumer.lti_launch_url
+
+        return ''
+
+    def get_lti_1p3_custom_parameters(self, resolved=None):
+        """Parses XBlock custom_parameters field values to use on LTI 1.3 launch data.
         This allows us to transform the list items on the custom_parameters field into a dictionary of
         custom parameters, it will also resolve any dynamic custom parameter present on the field.
+
+        resolved is the caller branch's resolution when the caller has one: the list and the
+        processor switch are then that branch's effective values, and an explicit empty list or
+        disabled switch stays that way. Without it the block's own fields decide.
+
         Returns:
             dict: Parsed custom_parameters dictionary
         """
+        if resolved is None:
+            custom_parameter_list = self.custom_parameters
+            enable_processors = self.enable_processors
+        else:
+            custom_parameter_list = self._get_effective_setting(resolved, 'custom_parameters')
+            enable_processors = self._get_effective_setting(resolved, 'enable_processors')
+
         custom_parameters = {}
 
         # Get site-wide extra parameters from processor functions.
-        for processor in self.get_parameter_processors():
+        for processor in self.get_parameter_processors(enable_processors):
             try:
                 default_params = getattr(processor, 'lti_xblock_default_params', {})
                 custom_parameters.update(default_params)
@@ -1913,8 +2230,7 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
                 # Useful for catching casual runtime errors in the processors.
                 log.exception('Error in XBlock LTI parameter processor "%s"', processor)
 
-        # Get custom parameters from XBlock settings.
-        for parameter in self.custom_parameters:
+        for parameter in custom_parameter_list:
             # Split parameter into key, value and remove leading, trailing spaces.
             key, value = map(str.strip, parameter.split(CUSTOM_PARAMETER_SEPARATOR, 1))
 
@@ -1926,16 +2242,23 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
 
         return custom_parameters
 
-    def get_lti_1p3_launch_data(self):
-        """
-        Return an instance of Lti1p3LaunchData, containing necessary data for an LTI 1.3 launch.
+    def get_lti_1p3_launch_data(self, resolved=None, config_id=None):
+        """Return an instance of Lti1p3LaunchData, containing necessary data for an LTI 1.3 launch.
+
+        resolved and config_id are the caller's branch snapshot when it has one, so one launch
+        describes one selection. Without them this resolves the branch and reads the placement row
+        itself.
         """
         # Runtime import since this will only run in the
         # Open edX LMS/Studio environments.
         # TODO: Replace this with a more appropriate API function that is intended for public use.
         # pylint: disable=import-outside-toplevel
         from lti_consumer.api import config_id_for_block
-        config_id = config_id_for_block(self)
+        from lti_consumer.resolver import resolve
+        if resolved is None:
+            resolved = self._with_effective_version(resolve(self))
+        if config_id is None:
+            config_id = config_id_for_block(self)
 
         location = self.scope_ids.usage_id
         course_key = str(location.context_key)
@@ -1944,15 +2267,16 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         full_name = None
         email = None
 
-        pii_sharing_enabled = self.get_pii_sharing_enabled()
+        pii_sharing_enabled = self.get_pii_sharing_enabled(resolved)
+        share_username, share_full_name, share_email = self._get_pii_sharing_selections(resolved)
         if pii_sharing_enabled:
             user_data = self.extract_real_user_data()
 
-            if self.ask_to_send_username and user_data['user_username']:
+            if share_username and user_data['user_username']:
                 username = user_data['user_username']
-            if self.ask_to_send_full_name and user_data['user_full_name']:
+            if share_full_name and user_data['user_full_name']:
                 full_name = user_data['user_full_name']
-            if self.ask_to_send_email and user_data['user_email']:
+            if share_email and user_data['user_email']:
                 email = user_data['user_email']
 
         launch_data = Lti1p3LaunchData(
@@ -1969,7 +2293,7 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             context_type=["course_offering"],
             context_title=self.get_context_title(),
             context_label=course_key,
-            custom_parameters=self.get_lti_1p3_custom_parameters(),
+            custom_parameters=self.get_lti_1p3_custom_parameters(resolved),
         )
 
         return launch_data
@@ -1985,42 +2309,60 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
             course.display_org_with_default if course else "",
         ])
 
-    def _get_lti_block_launch_handler(self):
+    def _get_lti_block_launch_handler(self, snapshot):
+        """Return the LTI block launch handler for one branch snapshot.
+
+        The snapshot carries the version and the placement the form URL must address, so this
+        render never resolves a second selection.
         """
-        Return the LTI block launch handler.
+        if snapshot.resolved.version == 'lti_1p1':
+            return self.runtime.handler_url(self, 'lti_launch_handler').rstrip('/?')
+
+        if not snapshot.serves_published:
+            return ''
+
+        launch_data = self.get_lti_1p3_launch_data(snapshot.resolved, snapshot.placement.config_id)
+
+        # Retrieve and set LTI 1.3 Launch start URL on the caller's own branch.
+        # pylint: disable=import-outside-toplevel
+        from lti_consumer.api import get_lti_1p3_content_url
+        return get_lti_1p3_content_url(launch_data, snapshot.resolved)
+
+    def _get_lti_1p3_launch_url(self, consumer, version=None):
+        """Return the LTI 1.3 launch URL the resolved registration and its overrides describe.
+
+        The block's lti_1p3_launch_url field is not a source: the registration owns the default and
+        an explicit placement override may replace it. version is the caller's snapshot version
+        when it has one.
         """
-        if self.get_resolved_lti_version() == 'lti_1p1':
-            lti_block_launch_handler = self.runtime.handler_url(self, 'lti_launch_handler').rstrip('/?')
-        else:
-            launch_data = self.get_lti_1p3_launch_data()
+        if version is None:
+            version = self.get_resolved_lti_version()
+        if consumer and version == 'lti_1p3':
+            return consumer.launch_url
 
-            # Retrieve and set LTI 1.3 Launch start URL
-            # Runtime import since this will only run in the Open edX LMS/Studio environments.
-            from lti_consumer.api import get_lti_1p3_content_url  # pylint: disable=import-outside-toplevel
-            lti_block_launch_handler = get_lti_1p3_content_url(
-                launch_data,
-            )
+        return ''
 
-        return lti_block_launch_handler
+    def _get_presentation_settings(self, resolved):
+        """Return the allowlisted presentation values this branch renders, keyed by field name.
 
-    def _get_lti_1p3_launch_url(self, consumer):
+        A reusable placement renders the registration's values with explicit overrides applied, so
+        a hidden launch, grading off, a zero weight or an empty button text renders as authored. An
+        external placement reads its own block fields.
         """
-        Return the LTI launch URL for LTI 1.3 integrations.
-        """
-        lti_1p3_launch_url = self.lti_1p3_launch_url.strip()
+        return {
+            name: self._get_effective_setting(resolved, name)
+            for name in PLACEMENT_PRESENTATION_FIELDS
+        }
 
-        # Get LTI launch URL from consumer if using database or external configuration type.
-        if consumer and self.get_resolved_lti_version() == 'lti_1p3' and self.config_type in ('database', 'external'):
-            lti_1p3_launch_url = consumer.launch_url
+    def _get_context_for_template(self, snapshot=None):
+        """Returns the context dict for LTI templates.
 
-        return lti_1p3_launch_url
-
-    def _get_context_for_template(self):
-        """
-        Returns the context dict for LTI templates.
+        snapshot is the caller's single branch resolution when it has one, so the launch URLs, the
+        form URL and every allowlisted presentation value of one render describe the same selection
+        even if it changes concurrently. Without it the branch is resolved here, once.
 
         Arguments:
-            None
+            snapshot (_BranchSnapshot): optional caller-branch snapshot
 
         Returns:
             dict: Context variables for templates
@@ -2032,44 +2374,45 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         allowed_attributes = dict(bleach.sanitizer.ALLOWED_ATTRIBUTES, **{'img': ['src', 'alt']})
         sanitized_comment = bleach.clean(self.score_comment, tags=allowed_tags, attributes=allowed_attributes)
 
-        lti_consumer = None
-        # Don't pull from the Django database unless the config_type is one that stores the LTI configuration in the
-        # database.
-        if self.config_type in ("database", "external"):
-            lti_consumer = self.get_lti_consumer()
+        if snapshot is None:
+            snapshot = self._get_branch_snapshot()
+        resolved = snapshot.resolved
+        lti_consumer = snapshot.consumer
 
-        launch_url = self._get_lti_launch_url(lti_consumer)
-        lti_block_launch_handler = self._get_lti_block_launch_handler()
-        lti_1p3_launch_url = self._get_lti_1p3_launch_url(lti_consumer)
+        launch_url = self._get_lti_launch_url(lti_consumer, resolved.version)
+        lti_block_launch_handler = self._get_lti_block_launch_handler(snapshot)
+        lti_1p3_launch_url = self._get_lti_1p3_launch_url(lti_consumer, resolved.version)
+        presentation = self._get_presentation_settings(resolved)
 
         # The values of ask_to_send_username, ask_to_send_full_name, and ask_to_send_email should only apply if PII
         # sharing is enabled.
-        pii_sharing_enabled = self.get_pii_sharing_enabled()
+        pii_sharing_enabled = self.get_pii_sharing_enabled(resolved)
+        share_username, share_full_name, share_email = self._get_pii_sharing_selections(resolved)
 
         return {
             'launch_url': launch_url.strip(),
             'lti_1p3_launch_url': lti_1p3_launch_url,
             'element_id': self.scope_ids.usage_id.html_id(),
             'element_class': getattr(self, 'category', ''),
-            'launch_target': self.launch_target,
-            'display_name': self.display_name,
+            'launch_target': presentation['launch_target'],
+            'display_name': presentation['display_name'],
             'form_url': lti_block_launch_handler,
-            'hide_launch': self.hide_launch,
-            'has_score': self.has_score,
-            'weight': self.weight,
+            'hide_launch': presentation['hide_launch'],
+            'has_score': presentation['has_score'],
+            'weight': presentation['weight'],
             'module_score': self.module_score,
             'comment': sanitized_comment,
             'description': self.description,
-            'ask_to_send_username': self.ask_to_send_username if pii_sharing_enabled else False,
-            'ask_to_send_full_name': self.ask_to_send_full_name if pii_sharing_enabled else False,
-            'ask_to_send_email': self.ask_to_send_email if pii_sharing_enabled else False,
-            'button_text': self.button_text,
-            'inline_height': self.inline_height,
-            'modal_vertical_offset': self._get_modal_position_offset(self.modal_height),
-            'modal_horizontal_offset': self._get_modal_position_offset(self.modal_width),
-            'modal_width': self.modal_width,
-            'accept_grades_past_due': self.accept_grades_past_due,
-            'lti_version': self.get_resolved_lti_version(),
+            'ask_to_send_username': share_username if pii_sharing_enabled else False,
+            'ask_to_send_full_name': share_full_name if pii_sharing_enabled else False,
+            'ask_to_send_email': share_email if pii_sharing_enabled else False,
+            'button_text': presentation['button_text'],
+            'inline_height': presentation['inline_height'],
+            'modal_vertical_offset': self._get_modal_position_offset(presentation['modal_height']),
+            'modal_horizontal_offset': self._get_modal_position_offset(presentation['modal_width']),
+            'modal_width': presentation['modal_width'],
+            'accept_grades_past_due': presentation['accept_grades_past_due'],
+            'lti_version': resolved.version,
         }
 
     def _get_modal_position_offset(self, viewport_percentage):
