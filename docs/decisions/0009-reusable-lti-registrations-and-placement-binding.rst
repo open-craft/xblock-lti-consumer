@@ -47,16 +47,17 @@ the client key and secret, the launch and redirect endpoints, the signing
 keys, the Advantage and Deep Linking settings, the PII a tool receives, and
 the default value of every field a placement may override.
 
-Its identity is ``passport_id``. The name is a label: it must be non-blank
+Its identity is ``passport_id``, a uuid for the configuration. The ``name`` is a label: it must be non-blank
 when a configuration is created or explicitly renamed, and it may repeat,
 because identity never comes from the name.
 
 Because the registration is shared rather than copied, rotating a
 credential or changing an inherited endpoint takes one edit, and a
 placement using the default picks the change up on its next read. A
-placement that overrides that field keeps its own value, so an overridden
+placement can override some fields from the reusable configuration. A
+placement that overrides a field keeps its own value, so an overridden
 launch URL keeps working after the registration's default changes. The
-version belongs to the registration too: the protocol is decided once per
+lti version belongs to the registration: the protocol is decided once per
 registration, and every placement selecting it uses that version.
 
 What lives on the placement
@@ -153,6 +154,60 @@ placement in external mode selects no registration and keeps its own field
 values, so the allowlist does not apply to it
 (:doc:`0006-pluggable-lti-configuration`).
 
+Eligibility
+-----------
+
+Eligibility depends on the registration's Creation Context and the
+destination, not on the actor. ``covers_course`` in
+``src/lti_consumer/reusable_context.py`` implements the current rule, and
+``src/lti_consumer/resolver.py`` enforces it when resolving a placement.
+
+Managing reusable configurations requires an authenticated, active account;
+an inactive account has no authority. A selected registration must be active
+for normal use. Verification reads may opt out of the active check, but they
+still enforce coverage.
+
+* A site context covers every course.
+* An organization context covers courses whose organization matches its
+  stored key.
+* A course context covers that course and run only. It ignores branch and
+  version and does not cover another run of the same course.
+* A configuration with no context is unassigned. It covers nothing, and only
+  Global Staff can manage or assign it.
+* A blank placement selection is unbound, separate from a malformed, unknown,
+  inactive or ineligible reference.
+
+For CCX, a parent-course context covers every CCX running under that course.
+A CCX context covers only that custom course, not its parent or sibling CCX.
+Site and organization contexts cover a CCX destination by site or
+organization. Only Global Staff can create or manage a CCX course context.
+Libraries are out of scope: there is no library context type, and a library
+destination is not eligible.
+
+Duplicate, paste and import
+---------------------------
+
+Duplicating, pasting or importing a block never creates a copy of its
+registration.
+
+* **Duplicate:** The duplicate uses the same registration as the original
+  block.
+* **Paste:** Studio reuses the registration if it covers the destination
+  course. Otherwise, Studio blocks the paste and tells the author why.
+* **Import:** Studio also reuses the registration if it exists and covers
+  the destination course. Unlike a paste, an import can proceed even if
+  the reference is missing, malformed or ineligible. Studio leaves the
+  reference unchanged. The block cannot launch, and the author sees a
+  warning when they open or preview it.
+
+On import, Studio reads ``reusable_configuration_id`` first. It falls back
+to ``lti_1p3_passport_id`` only if ``reusable_configuration_id`` is absent,
+not if it is explicitly blank.
+
+TODO (pending product confirmation): this ADR does not decide course re-run
+behavior for reusable selections and overrides. The duplicate, paste and
+import rules above do not imply a re-run policy.
+
 Publish and the effective value
 -------------------------------
 
@@ -216,3 +271,26 @@ only, excludes drafts and never-published blocks, is rebuildable, and loses
 an entry when the block stops being published or is deleted. That index is
 planned, not built: the foreign key exists today, and no index, count or
 lifecycle is implemented.
+
+Consequences
+============
+
+The runtime change and the cutover command must ship in the same release.
+Existing LTI 1.1 and 1.3 blocks that need conversion cannot launch on the
+new runtime until they have a valid registration selection.
+
+A conflict does not block the rest of the cutover. The command skips that
+block, leaves it unbound and reports the block and conflicting settings to
+the operator. The cutover can finish with warnings. After resolving the
+conflict, the operator reruns the command to restore launches for that
+block. Already converted blocks stay unchanged.
+
+For LTI 1.1, conversion reads legacy course passports and block IDs, and
+launches then use the selected registration for credentials. Deprecating the
+course's ``lti_passports`` setting and the block's ``lti_id`` field requires
+a separate DEPR.
+
+The cutover will provision missing ``LtiConfiguration`` rows for converted
+placements, including blocks that have never launched. For new and imported
+blocks, publication will provision the row, not the first launch. Course
+re-run behaviour remains open pending product confirmation.
