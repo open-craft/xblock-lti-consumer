@@ -19,12 +19,15 @@ LEGACY_REFERENCE = "26f07117-c602-4ecf-a793-a203d01e51ed"
 class TestReusableOlx(SimpleTestCase):
     """Exercise the real XBlock XML parser and serializer, without SQL access."""
 
-    def parse(self, attributes):
+    def parse(self, source):
         """Import into fresh field storage, as a destination block would."""
         with patch("workbench.runtime.WORKBENCH_KVS", DictKeyValueStore()):
             runtime = WorkbenchRuntime()
         keys = ScopeIds(None, "lti_consumer", "definition", "usage")
-        node = etree.Element("lti_consumer", attributes)
+        if isinstance(source, etree._Element):
+            node = source
+        else:
+            node = etree.Element("lti_consumer", source)
         return LtiConsumerXBlock.parse_xml(node, runtime, keys)
 
     def export(self, block):
@@ -85,8 +88,8 @@ class TestReusableOlx(SimpleTestCase):
         self.assertEqual(self.export(block).get("reusable_configuration_id"), reference)
 
     @ddt.data("saved-tool-public-key", None)
-    def test_settings_fields_and_reference_only_export(self, public_key):
-        """Transport uses content fields and cannot look up registration credentials."""
+    def test_settings_fields_and_authored_public_key_round_trip(self, public_key):
+        """Transport keeps authored keys, excludes the legacy marker, and prefers the canonical reference."""
         block = self.parse({"reusable_configuration_id": REFERENCE})
         block.lti_1p3_passport_id = LEGACY_REFERENCE if public_key else None
         block.lti_1p3_tool_public_key = public_key
@@ -95,29 +98,38 @@ class TestReusableOlx(SimpleTestCase):
         exported = self.export(block)
         self.assertEqual(exported.get("reusable_configuration_id"), REFERENCE)
         self.assertNotIn("lti_1p3_passport_id", exported.attrib)
-        self.assertNotIn("lti_1p3_tool_public_key", exported.attrib)
         serialized = etree.tostring(exported).decode()
-        self.assertNotIn("saved-tool-public-key", serialized)
         self.assertNotIn("lti_1p3_passport_id", serialized)
-        self.assertNotIn("lti_1p3_tool_public_key", serialized)
+        if public_key is None:
+            self.assertIsNone(exported.get("lti_1p3_tool_public_key"))
+            self.assertNotIn("None", serialized)
+        else:
+            self.assertEqual(exported.get("lti_1p3_tool_public_key"), public_key)
 
-    def test_a_stored_legacy_reference_exports_as_the_reference(self):
+        imported = self.parse(exported)
+        self.assertEqual(imported.reusable_configuration_id, REFERENCE)
+        self.assertEqual(imported.lti_1p3_tool_public_key, public_key)
+        self.assertFalse(imported.lti_1p3_passport_id)
+
+    @ddt.data((None, None), ("", ""), (LEGACY_REFERENCE, LEGACY_REFERENCE))
+    @ddt.unpack
+    def test_a_stored_legacy_reference_exports_as_the_reference(self, legacy_reference, expected):
         block = self.parse({})
-        block.lti_1p3_passport_id = LEGACY_REFERENCE
+        block.lti_1p3_passport_id = legacy_reference
         block.save()
         self.assertFalse(block.fields["reusable_configuration_id"].is_set_on(block))
 
         exported = self.export(block)
 
-        self.assertEqual(exported.get("reusable_configuration_id"), LEGACY_REFERENCE)
+        self.assertEqual(exported.get("reusable_configuration_id"), expected)
         self.assertNotIn("lti_1p3_passport_id", exported.attrib)
         # Exporting reads stored content and never rewrites it.
-        self.assertEqual(block.lti_1p3_passport_id, LEGACY_REFERENCE)
+        self.assertEqual(block.lti_1p3_passport_id, legacy_reference)
         self.assertEqual(block.reusable_configuration_id, "")
         self.assertFalse(block.fields["reusable_configuration_id"].is_set_on(block))
 
         imported = self.parse(dict(exported.attrib))
-        self.assertEqual(imported.reusable_configuration_id, LEGACY_REFERENCE)
+        self.assertEqual(imported.reusable_configuration_id, expected or "")
         self.assertFalse(imported.lti_1p3_passport_id)
 
     def test_a_stored_explicit_blank_reference_wins_over_the_legacy_reference(self):

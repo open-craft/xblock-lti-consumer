@@ -2107,8 +2107,6 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         if field_name == "lti_1p3_passport_id":
             self._export_legacy_reference(node)
             return
-        if field_name == "lti_1p3_tool_public_key":
-            return
         super()._add_field(node, field_name, field)
 
     def _export_legacy_reference(self, node):
@@ -2117,6 +2115,8 @@ class LtiConsumerXBlock(StudioEditableXBlockMixin, XBlock):
         if canonical.is_set_on(self):
             return
         legacy_reference = read_authored(self, "lti_1p3_passport_id")
+        if legacy_reference is None:
+            return
         node.set("reusable_configuration_id", canonical.to_string(legacy_reference))
 
     def index_dictionary(self):
