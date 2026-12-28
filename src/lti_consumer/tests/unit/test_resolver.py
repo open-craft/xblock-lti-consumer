@@ -12,6 +12,7 @@ import ddt
 from django.db import connection
 from django.test import SimpleTestCase, TestCase
 from django.test.utils import CaptureQueriesContext
+from django.utils.functional import Promise
 from opaque_keys.edx.keys import CourseKey
 from opaque_keys.edx.locator import CourseLocator, LibraryLocator
 from xblock.runtime import DictKeyValueStore, KvsFieldData
@@ -175,10 +176,46 @@ class ResolutionTaxonomyTests(TestCase):
         )
 
     def test_reserved_and_typed_errors_keep_their_own_reason(self):
+        usage_key = 'block-v1:Org+Course+Run+type@lti_consumer+block@placement'
         self.assertIs(UnboundSelection().reason, ResolutionReason.UNBOUND)
-        self.assertIs(UnsupportedVersion('unsupported').reason, ResolutionReason.UNSUPPORTED_VERSION)
-        self.assertIs(MissingServiceRow('missing row').reason, ResolutionReason.MISSING_SERVICE_ROW)
-        self.assertIsInstance(MissingServiceRow('missing row'), PlacementResolutionError)
+        for error_type, reason in (
+            (UnsupportedVersion, ResolutionReason.UNSUPPORTED_VERSION),
+            (MissingServiceRow, ResolutionReason.MISSING_SERVICE_ROW),
+        ):
+            with self.subTest(error=error_type.__name__):
+                error = error_type(usage_key)
+                self.assertIs(error.reason, reason)
+                self.assertIs(error.usage_key, usage_key)
+                self.assertIsInstance(error, PlacementResolutionError)
+        self.assertIsNone(UnsupportedVersion().usage_key)
+        self.assertIsNone(MissingServiceRow().usage_key)
+
+    def test_placement_resolution_messages_are_lazy_and_translated_at_stringification(self):
+        usage_key = 'block-v1:Org+Course+Run+type@lti_consumer+block@placement'
+        errors = (
+            (UnboundSelection(usage_key), 'This placement has no reusable configuration selected.'),
+            (UnsupportedVersion(usage_key), 'The selected reusable configuration has no usable LTI version.'),
+            (MissingPublishedBlock(usage_key), 'This placement has no published version.'),
+            (MissingServiceRow(usage_key), 'The published placement has no service row.'),
+        )
+        for error, message in errors:
+            with self.subTest(error=type(error).__name__):
+                self.assertIsInstance(error.args[0], Promise)
+                self.assertEqual(str(error), message)
+        unresolved_messages = (
+            (ResolutionReason.MALFORMED,
+             'The selected reusable configuration reference is not a configuration ID.'),
+            (ResolutionReason.NONEXISTENT, 'The selected reusable configuration does not exist.'),
+            (ResolutionReason.INACTIVE, 'The selected reusable configuration is inactive.'),
+            (ResolutionReason.INCOMPLETE, 'The selected reusable configuration is incomplete.'),
+            (ResolutionReason.INELIGIBLE,
+             'The selected reusable configuration is not available in this course.'),
+        )
+        for reason, message in unresolved_messages:
+            with self.subTest(reason=reason):
+                error = UnresolvedRegistration(reason)
+                self.assertIsInstance(error.args[0], Promise)
+                self.assertEqual(str(error), message)
 
     def test_error_text_carries_no_stored_material(self):
         registration = registration_1p1(lti_1p1_client_key='', lti_1p1_client_secret='registration-secret')

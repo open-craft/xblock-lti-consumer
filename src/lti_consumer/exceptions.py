@@ -4,6 +4,8 @@ Exceptions for the LTI Consumer.
 
 from enum import Enum
 
+from django.utils.translation import gettext_lazy as _
+
 
 class LtiError(Exception):
     """
@@ -44,7 +46,7 @@ class PlacementResolutionError(LtiError):
     def __init__(self, reason, message, usage_key=None):
         self.reason = reason
         self.usage_key = usage_key
-        super().__init__(str(message))
+        super().__init__(message)
 
 
 class UnboundSelection(PlacementResolutionError):
@@ -53,7 +55,7 @@ class UnboundSelection(PlacementResolutionError):
     def __init__(self, usage_key=None):
         super().__init__(
             ResolutionReason.UNBOUND,
-            'This placement has no reusable configuration selected.',
+            _('This placement has no reusable configuration selected.'),
             usage_key,
         )
 
@@ -69,11 +71,11 @@ class UnresolvedRegistration(PlacementResolutionError):
         ResolutionReason.INELIGIBLE,
     })
     MESSAGES = {
-        ResolutionReason.MALFORMED: 'The selected reusable configuration reference is not a configuration ID.',
-        ResolutionReason.NONEXISTENT: 'The selected reusable configuration does not exist.',
-        ResolutionReason.INACTIVE: 'The selected reusable configuration is inactive.',
-        ResolutionReason.INCOMPLETE: 'The selected reusable configuration is incomplete.',
-        ResolutionReason.INELIGIBLE: 'The selected reusable configuration is not available in this course.',
+        ResolutionReason.MALFORMED: _('The selected reusable configuration reference is not a configuration ID.'),
+        ResolutionReason.NONEXISTENT: _('The selected reusable configuration does not exist.'),
+        ResolutionReason.INACTIVE: _('The selected reusable configuration is inactive.'),
+        ResolutionReason.INCOMPLETE: _('The selected reusable configuration is incomplete.'),
+        ResolutionReason.INELIGIBLE: _('The selected reusable configuration is not available in this course.'),
     }
 
     def __init__(self, reason, usage_key=None):
@@ -85,8 +87,12 @@ class UnresolvedRegistration(PlacementResolutionError):
 class UnsupportedVersion(PlacementResolutionError):
     """No version is guessed from another source."""
 
-    def __init__(self, message='The selected reusable configuration has no usable LTI version.', usage_key=None):
-        super().__init__(ResolutionReason.UNSUPPORTED_VERSION, message, usage_key)
+    def __init__(self, usage_key=None):
+        super().__init__(
+            ResolutionReason.UNSUPPORTED_VERSION,
+            _('The selected reusable configuration has no usable LTI version.'),
+            usage_key,
+        )
 
 
 class MissingPublishedBlock(PlacementResolutionError):
@@ -95,7 +101,7 @@ class MissingPublishedBlock(PlacementResolutionError):
     def __init__(self, usage_key):
         super().__init__(
             ResolutionReason.MISSING_PUBLISHED_BLOCK,
-            'This placement has no published version.',
+            _('This placement has no published version.'),
             usage_key,
         )
 
@@ -103,8 +109,12 @@ class MissingPublishedBlock(PlacementResolutionError):
 class MissingServiceRow(PlacementResolutionError):
     """A missing service row does not mean the author selected the wrong registration."""
 
-    def __init__(self, message='The published placement has no service row.', usage_key=None):
-        super().__init__(ResolutionReason.MISSING_SERVICE_ROW, message, usage_key)
+    def __init__(self, usage_key=None):
+        super().__init__(
+            ResolutionReason.MISSING_SERVICE_ROW,
+            _('The published placement has no service row.'),
+            usage_key,
+        )
 
 
 class ReusableConfigurationError(Exception):
