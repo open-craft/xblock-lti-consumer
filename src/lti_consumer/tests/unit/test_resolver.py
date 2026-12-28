@@ -91,17 +91,8 @@ class PlacementOverrideAllowlistTests(SimpleTestCase):
     """Every allowlisted row must name a real block field and a real registration field.
     """
     def test_both_launch_url_rows_are_allowlisted_on_their_own_fields(self):
-        connection_rows = {
-            entry.adr_row: entry for entry in PLACEMENT_OVERRIDE_ALLOWLIST.values()
-            if entry.adr_row.startswith('Launch URL')
-        }
-        self.assertEqual(
-            list(connection_rows),
-            ['Launch URL (LTI 1.1)', 'Launch URL (LTI 1.3)'],
-            'both Launch URL rows are allowlisted, and they are distinct rows',
-        )
-        lti_1p1_row = connection_rows['Launch URL (LTI 1.1)']
-        lti_1p3_row = connection_rows['Launch URL (LTI 1.3)']
+        lti_1p1_row = PLACEMENT_OVERRIDE_ALLOWLIST['launch_url']
+        lti_1p3_row = PLACEMENT_OVERRIDE_ALLOWLIST['lti_1p3_launch_url']
         self.assertEqual(
             ('launch_url', 'lti_1p1_launch_url'),
             (lti_1p1_row.block_field, lti_1p1_row.configuration_field),
@@ -113,7 +104,7 @@ class PlacementOverrideAllowlistTests(SimpleTestCase):
 
     def test_every_row_names_its_block_field_key_and_a_real_registration_field(self):
         for block_field, entry in PLACEMENT_OVERRIDE_ALLOWLIST.items():
-            with self.subTest(row=entry.adr_row):
+            with self.subTest(block_field=block_field):
                 self.assertEqual(entry.block_field, block_field)
                 self.assertIn(entry.block_field, LtiConsumerXBlock.fields)
                 self.assertIsNotNone(ReusableLtiConfiguration._meta.get_field(entry.configuration_field))

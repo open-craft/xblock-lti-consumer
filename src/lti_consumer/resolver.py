@@ -81,35 +81,33 @@ class _Binding(NamedTuple):
 
 @dataclass(frozen=True)
 class PlacementOverrideField:
+    """One placement override mapping.
 
-    adr_row: str
+    block_field is the XBlock field name and persisted placement_overrides key;
+    configuration_field is the ReusableLtiConfiguration field used as its default.
+    """
+
     block_field: str
     configuration_field: str
 
 
+# Mirrors the placement-override table in ADR 0009; keep the table and this
+# mapping in sync. Keys are the persisted placement_overrides keys.
 PLACEMENT_OVERRIDE_ALLOWLIST = {
-    'launch_url': PlacementOverrideField(
-        'Launch URL (LTI 1.1)', 'launch_url', 'lti_1p1_launch_url',
-    ),
-    'lti_1p3_launch_url': PlacementOverrideField(
-        'Launch URL (LTI 1.3)', 'lti_1p3_launch_url', 'lti_1p3_launch_url',
-    ),
-    'display_name': PlacementOverrideField('Display Name', 'display_name', 'display_name'),
-    'has_score': PlacementOverrideField('Enable Grading', 'has_score', 'enable_grading'),
-    'weight': PlacementOverrideField('Grade Weight', 'weight', 'grade_weight'),
-    'accept_grades_past_due': PlacementOverrideField(
-        'Accept Grades After Due Date', 'accept_grades_past_due', 'accept_grades_after_due_date',
-    ),
-    'hide_launch': PlacementOverrideField('Hide External Tool', 'hide_launch', 'hide_external_tool'),
-    'launch_target': PlacementOverrideField('Open Tool In', 'launch_target', 'open_tool_in'),
-    'inline_height': PlacementOverrideField('In-Line Height', 'inline_height', 'inline_height'),
-    'modal_height': PlacementOverrideField('Modal Height', 'modal_height', 'modal_height'),
-    'modal_width': PlacementOverrideField('Modal Width', 'modal_width', 'modal_width'),
-    'button_text': PlacementOverrideField('Launch Button Text', 'button_text', 'launch_button_text'),
-    'enable_processors': PlacementOverrideField(
-        'Send Extra Parameters', 'enable_processors', 'send_extra_parameters',
-    ),
-    'custom_parameters': PlacementOverrideField('Custom Parameters', 'custom_parameters', 'custom_parameters'),
+    'launch_url': PlacementOverrideField('launch_url', 'lti_1p1_launch_url'),
+    'lti_1p3_launch_url': PlacementOverrideField('lti_1p3_launch_url', 'lti_1p3_launch_url'),
+    'display_name': PlacementOverrideField('display_name', 'display_name'),
+    'has_score': PlacementOverrideField('has_score', 'enable_grading'),
+    'weight': PlacementOverrideField('weight', 'grade_weight'),
+    'accept_grades_past_due': PlacementOverrideField('accept_grades_past_due', 'accept_grades_after_due_date'),
+    'hide_launch': PlacementOverrideField('hide_launch', 'hide_external_tool'),
+    'launch_target': PlacementOverrideField('launch_target', 'open_tool_in'),
+    'inline_height': PlacementOverrideField('inline_height', 'inline_height'),
+    'modal_height': PlacementOverrideField('modal_height', 'modal_height'),
+    'modal_width': PlacementOverrideField('modal_width', 'modal_width'),
+    'button_text': PlacementOverrideField('button_text', 'launch_button_text'),
+    'enable_processors': PlacementOverrideField('enable_processors', 'send_extra_parameters'),
+    'custom_parameters': PlacementOverrideField('custom_parameters', 'custom_parameters'),
 }
 
 
