@@ -117,7 +117,7 @@ def load_enough_xblock(location: UsageKey):  # pragma: nocover
         return xblock_api.load_block(location, None)
 
 
-def load_published_xblock(location):  # pragma: nocover
+def load_published_xblock(location):
     """Callers fail closed, so a missing published branch returns None instead of a draft or library
     block.
     """
