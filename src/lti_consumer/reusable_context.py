@@ -36,6 +36,44 @@ class CreationContext:
     key: str = ''
 
 
+def covers_course(configuration, course_key):
+    """One rule for resolver, import, paste preflight and picker, so it takes no actor and reads no
+    platform fact.
+    """
+    if course_key is None or getattr(configuration, 'context_type', None) is None:
+        return False
+    try:
+        destination = _canonical_course_key(course_key)
+    except ReusableConfigurationError:
+        return False
+    if configuration.context_type == 'site':
+        return True
+    if configuration.context_type == 'organization':
+        return bool(configuration.context_key) and configuration.context_key == destination.org.lower()
+    if configuration.context_type == 'course':
+        try:
+            context_key = _canonical_course_key(configuration.context_key)
+        except ReusableConfigurationError:
+            return False
+        return context_key == destination or (
+            isinstance(destination, CCXLocator) and context_key == destination.to_course_locator()
+        )
+    return False
+
+
+def _canonical_course_key(value, field='context.key'):
+    """Branch and version are dropped so two spellings of the same course compare equal."""
+    try:
+        course_key = value if isinstance(value, CourseKey) else CourseKey.from_string(value)
+    except (InvalidKeyError, TypeError, ValueError):
+        _invalid(_('Invalid course key.'), field)
+    if not isinstance(course_key, CourseLocator):
+        _invalid(_('A course key is required.'), field)
+    if not all((course_key.org, course_key.course, course_key.run)):
+        _invalid(_('A full course key is required.'), field)
+    return course_key.for_branch(None).version_agnostic()
+
+
 def _invalid(message, field):
     """Raise an invalid-category error addressed to one member."""
     raise ReusableConfigurationError('invalid', message, field=field)
@@ -74,7 +112,7 @@ class CreationContextPolicy:
             self._resolve_organization(organization_key)
             return CreationContext(type='organization', key=organization_key)
 
-        course_key = self._normalize_course_key(raw_key)
+        course_key = _canonical_course_key(raw_key)
         if len(str(course_key)) > self._context_key_max_length():
             _invalid(_('The context key is too long.'), 'context.key')
         self._authorize_course_context(course_key)
@@ -106,7 +144,7 @@ class CreationContextPolicy:
 
         requested_course_key = None
         if course_key is not None:
-            requested_course_key = self._normalize_course_key(course_key, field='course_key')
+            requested_course_key = _canonical_course_key(course_key, field='course_key')
 
         if not self._is_global_staff():
             accessible_keys = self._accessible_course_keys()
@@ -149,7 +187,7 @@ class CreationContextPolicy:
         if not configuration.context_key:
             return False
         try:
-            course_key = self._normalize_course_key(configuration.context_key)
+            course_key = _canonical_course_key(configuration.context_key)
         except ReusableConfigurationError:
             return False
         if isinstance(course_key, CCXLocator) and not is_global_staff:
@@ -178,19 +216,6 @@ class CreationContextPolicy:
         if not isinstance(key, str) or not key.strip():
             _invalid(_('A context key is required for course and organization contexts.'), 'context.key')
         return context_type, key.strip()
-
-    @staticmethod
-    def _normalize_course_key(value, field='context.key'):
-        """Return a canonical CourseLocator, or raise an addressed error."""
-        try:
-            course_key = value if isinstance(value, CourseKey) else CourseKey.from_string(value)
-        except (InvalidKeyError, TypeError, ValueError):
-            _invalid(_('Invalid course key.'), field)
-        if not isinstance(course_key, CourseLocator):
-            _invalid(_('A course key is required.'), field)
-        if not all((course_key.org, course_key.course, course_key.run)):
-            _invalid(_('A full course key is required.'), field)
-        return course_key.for_branch(None).version_agnostic()
 
     @staticmethod
     def _normalize_organization_key(raw_key):
@@ -267,7 +292,7 @@ class CreationContextPolicy:
             keys = []
             for key in compat.get_studio_accessible_course_keys(self._actor):
                 try:
-                    keys.append(self._normalize_course_key(key))
+                    keys.append(_canonical_course_key(key))
                 except ReusableConfigurationError:
                     continue
             self._accessible_course_keys_cache = keys
